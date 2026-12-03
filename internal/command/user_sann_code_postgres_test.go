@@ -639,6 +639,11 @@ func TestSannT10OtherInvalidationsPostgres(t *testing.T) {
 // Pause the real INSERT after PostgreSQL has assigned its sequence. A lock
 // commits at that exact sequence, forcing events2_pkey, rollback and a new TX.
 func TestSannT10Events2PrimaryKeyRetryPostgres(t *testing.T) {
+	if os.Getenv("SANN_P4_POLICY") != "" {
+		// With a P4 policy the held success owns the user lock, so the forced events2_pkey
+		// collision cannot happen. TestSannP4ConcurrentAttemptsSerializePostgres covers this case.
+		t.Skip("T10 variant 8 runs only without SANN_P4_POLICY")
+	}
 	f := newSannFixture(t)
 	g := f.email(t)
 	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
