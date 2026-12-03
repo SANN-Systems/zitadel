@@ -113,7 +113,7 @@ func (l *Login) checkUserInitCode(w http.ResponseWriter, r *http.Request, authRe
 	err = l.command.HumanVerifyInitCode(setContext(r.Context(), userOrgID), data.UserID, userOrgID, data.Code, data.Password, userAgentID, initCodeGenerator)
 	if err != nil {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error verifying initial code")
-		l.renderInitUser(w, r, authReq, data.UserID, data.LoginName, "", data.PasswordSet, zerrors.ThrowInvalidArgument(nil, "LOGIN-lk3os", "Errors.User.Code.Invalid"))
+		l.renderInitUser(w, r, authReq, data.UserID, data.LoginName, "", data.PasswordSet, sannCodeCheckError(err, "LOGIN-lk3os"))
 		return
 	}
 	l.renderInitUserDone(w, r, authReq, userOrgID)
@@ -133,7 +133,7 @@ func (l *Login) resendUserInit(w http.ResponseWriter, r *http.Request, authReq *
 	_, err = l.command.ResendInitialMail(setContext(r.Context(), userOrgID), userID, "", userOrgID, initCodeGenerator, authRequestID)
 	if !zerrors.IsInternal(err) {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error requesting init mail")
-		err = nil // we ignore errors on resend to not leak information
+		err = sannResendError(err) // we ignore errors on resend to not leak information, except the hourly limit
 	}
 	l.renderInitUser(w, r, authReq, userID, loginName, "", showPassword, err)
 }

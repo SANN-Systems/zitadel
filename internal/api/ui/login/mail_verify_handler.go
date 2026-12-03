@@ -124,7 +124,7 @@ func (l *Login) handleMailVerificationCheck(w http.ResponseWriter, r *http.Reque
 	_, err = l.command.CreateHumanEmailVerificationCode(setContext(r.Context(), userOrg), data.UserID, userOrg, emailCodeGenerator, authReqID)
 	if !zerrors.IsInternal(err) {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error requesting mail verification")
-		err = nil // we ignore errors on resend to not leak information
+		err = sannResendError(err) // we ignore errors on resend to not leak information, except the hourly limit
 	}
 	l.renderMailVerification(w, r, authReq, data.UserID, "", data.PasswordInit, err)
 }
@@ -144,7 +144,7 @@ func (l *Login) checkMailCode(w http.ResponseWriter, r *http.Request, authReq *d
 	_, err = l.command.VerifyHumanEmail(setContext(r.Context(), userOrg), userID, code, userOrg, password, userAgentID, emailCodeGenerator)
 	if err != nil {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error verifying email code")
-		l.renderMailVerification(w, r, authReq, userID, "", password != "", zerrors.ThrowInvalidArgument(nil, "LOGIN-WSdsg", "Errors.User.Code.Invalid"))
+		l.renderMailVerification(w, r, authReq, userID, "", password != "", sannCodeCheckError(err, "LOGIN-WSdsg"))
 		return
 	}
 	l.renderMailVerified(w, r, authReq, userOrg)

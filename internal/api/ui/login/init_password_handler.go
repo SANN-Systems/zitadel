@@ -96,7 +96,7 @@ func (l *Login) checkPWCode(w http.ResponseWriter, r *http.Request, authReq *dom
 	_, err := l.command.SetPasswordWithVerifyCode(setContext(r.Context(), userOrg), userOrg, data.UserID, data.Code, data.Password, userAgentID, false)
 	if err != nil {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error setting initial password")
-		l.renderInitPassword(w, r, authReq, data.UserID, "", zerrors.ThrowInvalidArgument(nil, "LOGIN-as3k2", "Errors.User.Code.Invalid"))
+		l.renderInitPassword(w, r, authReq, data.UserID, "", sannLinkCheckError(err, "LOGIN-as3k2"))
 		return
 	}
 	l.renderInitPasswordDone(w, r, authReq, userOrg)
@@ -114,9 +114,9 @@ func (l *Login) resendPasswordSet(w http.ResponseWriter, r *http.Request, authRe
 	_, err := l.command.RequestSetPassword(setContext(r.Context(), userOrg), userID, userOrg, domain.NotificationTypeEmail, authReqID)
 	if !zerrors.IsInternal(err) {
 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error requesting password reset")
-		err = nil // we ignore errors on resend to not leak information
 	}
-	l.renderInitPassword(w, r, authReq, userID, "", nil)
+	// we ignore errors on resend to not leak information, except the hourly limit (internal errors stay hidden as upstream)
+	l.renderInitPassword(w, r, authReq, userID, "", sannResendError(err))
 }
 
 func (l *Login) renderInitPassword(w http.ResponseWriter, r *http.Request, authReq *domain.AuthRequest, userID, code string, err error) {

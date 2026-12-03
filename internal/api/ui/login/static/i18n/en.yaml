@@ -489,6 +489,9 @@ Errors:
       HasNumber: Password must contain number
       HasSymbol: Password must contain symbol
     Code:
+      Exhausted: "This code no longer works. Request a new code."
+      LinkExhausted: "This link no longer works. Use Reset Password, or ask for a new invitation."
+      TooMany: "Too many codes requested. Try again at the start of the next hour."
       Expired: Code is expired
       Invalid: Code is invalid
       Empty: Code is empty
