@@ -1,0 +1,320 @@
+diff --git a/internal/api/ui/login/init_password_handler.go b/internal/api/ui/login/init_password_handler.go
+index 1769013..75c0062 100644
+--- a/internal/api/ui/login/init_password_handler.go
++++ b/internal/api/ui/login/init_password_handler.go
+@@ -96,7 +96,7 @@ func (l *Login) checkPWCode(w http.ResponseWriter, r *http.Request, authReq *dom
+ 	_, err := l.command.SetPasswordWithVerifyCode(setContext(r.Context(), userOrg), userOrg, data.UserID, data.Code, data.Password, userAgentID, false)
+ 	if err != nil {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error setting initial password")
+-		l.renderInitPassword(w, r, authReq, data.UserID, "", zerrors.ThrowInvalidArgument(nil, "LOGIN-as3k2", "Errors.User.Code.Invalid"))
++		l.renderInitPassword(w, r, authReq, data.UserID, "", sannLinkCheckError(err, "LOGIN-as3k2"))
+ 		return
+ 	}
+ 	l.renderInitPasswordDone(w, r, authReq, userOrg)
+@@ -114,9 +114,9 @@ func (l *Login) resendPasswordSet(w http.ResponseWriter, r *http.Request, authRe
+ 	_, err := l.command.RequestSetPassword(setContext(r.Context(), userOrg), userID, userOrg, domain.NotificationTypeEmail, authReqID)
+ 	if !zerrors.IsInternal(err) {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error requesting password reset")
+-		err = nil // we ignore errors on resend to not leak information
+ 	}
+-	l.renderInitPassword(w, r, authReq, userID, "", nil)
++	// we ignore errors on resend to not leak information, except the hourly limit (internal errors stay hidden as upstream)
++	l.renderInitPassword(w, r, authReq, userID, "", sannResendError(err))
+ }
+ 
+ func (l *Login) renderInitPassword(w http.ResponseWriter, r *http.Request, authReq *domain.AuthRequest, userID, code string, err error) {
+diff --git a/internal/api/ui/login/init_user_handler.go b/internal/api/ui/login/init_user_handler.go
+index 2892875..3c46160 100644
+--- a/internal/api/ui/login/init_user_handler.go
++++ b/internal/api/ui/login/init_user_handler.go
+@@ -113,7 +113,7 @@ func (l *Login) checkUserInitCode(w http.ResponseWriter, r *http.Request, authRe
+ 	err = l.command.HumanVerifyInitCode(setContext(r.Context(), userOrgID), data.UserID, userOrgID, data.Code, data.Password, userAgentID, initCodeGenerator)
+ 	if err != nil {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error verifying initial code")
+-		l.renderInitUser(w, r, authReq, data.UserID, data.LoginName, "", data.PasswordSet, zerrors.ThrowInvalidArgument(nil, "LOGIN-lk3os", "Errors.User.Code.Invalid"))
++		l.renderInitUser(w, r, authReq, data.UserID, data.LoginName, "", data.PasswordSet, sannCodeCheckError(err, "LOGIN-lk3os"))
+ 		return
+ 	}
+ 	l.renderInitUserDone(w, r, authReq, userOrgID)
+@@ -133,7 +133,7 @@ func (l *Login) resendUserInit(w http.ResponseWriter, r *http.Request, authReq *
+ 	_, err = l.command.ResendInitialMail(setContext(r.Context(), userOrgID), userID, "", userOrgID, initCodeGenerator, authRequestID)
+ 	if !zerrors.IsInternal(err) {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error requesting init mail")
+-		err = nil // we ignore errors on resend to not leak information
++		err = sannResendError(err) // we ignore errors on resend to not leak information, except the hourly limit
+ 	}
+ 	l.renderInitUser(w, r, authReq, userID, loginName, "", showPassword, err)
+ }
+diff --git a/internal/api/ui/login/mail_verify_handler.go b/internal/api/ui/login/mail_verify_handler.go
+index ee6d33f..571e4da 100644
+--- a/internal/api/ui/login/mail_verify_handler.go
++++ b/internal/api/ui/login/mail_verify_handler.go
+@@ -124,7 +124,7 @@ func (l *Login) handleMailVerificationCheck(w http.ResponseWriter, r *http.Reque
+ 	_, err = l.command.CreateHumanEmailVerificationCode(setContext(r.Context(), userOrg), data.UserID, userOrg, emailCodeGenerator, authReqID)
+ 	if !zerrors.IsInternal(err) {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", data.UserID).WithError(err).Warn("error requesting mail verification")
+-		err = nil // we ignore errors on resend to not leak information
++		err = sannResendError(err) // we ignore errors on resend to not leak information, except the hourly limit
+ 	}
+ 	l.renderMailVerification(w, r, authReq, data.UserID, "", data.PasswordInit, err)
+ }
+@@ -144,7 +144,7 @@ func (l *Login) checkMailCode(w http.ResponseWriter, r *http.Request, authReq *d
+ 	_, err = l.command.VerifyHumanEmail(setContext(r.Context(), userOrg), userID, code, userOrg, password, userAgentID, emailCodeGenerator)
+ 	if err != nil {
+ 		logging.WithFields("instanceID", authz.GetInstance(r.Context()).InstanceID(), "userID", userID).WithError(err).Warn("error verifying email code")
+-		l.renderMailVerification(w, r, authReq, userID, "", password != "", zerrors.ThrowInvalidArgument(nil, "LOGIN-WSdsg", "Errors.User.Code.Invalid"))
++		l.renderMailVerification(w, r, authReq, userID, "", password != "", sannCodeCheckError(err, "LOGIN-WSdsg"))
+ 		return
+ 	}
+ 	l.renderMailVerified(w, r, authReq, userOrg)
+diff --git a/internal/api/ui/login/sann_code_errors.go b/internal/api/ui/login/sann_code_errors.go
+new file mode 100644
+index 0000000..e46c7a0
+--- /dev/null
++++ b/internal/api/ui/login/sann_code_errors.go
+@@ -0,0 +1,52 @@
++package login
++
++import (
++	"errors"
++
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++// Sann (patch 0003): the v1 pages show the lockout and the hourly limit from the command
++// layer (patch 0001) with the texts decided in K1245. All other errors stay masked as upstream.
++const (
++	sannCodeExhaustedID = "COMMAND-SannKodeBrukt"
++	sannTooManyCodesID  = "COMMAND-SannForMangeKoder"
++)
++
++func sannErrorID(err error) string {
++	var zErr *zerrors.ZitadelError
++	if errors.As(err, &zErr) {
++		return zErr.ID
++	}
++	return ""
++}
++
++// sannCodeCheckError replaces upstream's fixed "invalid code" after a failed code check.
++func sannCodeCheckError(err error, id string) error {
++	if sannErrorID(err) == sannCodeExhaustedID {
++		return err
++	}
++	return zerrors.ThrowInvalidArgument(nil, id, "Errors.User.Code.Invalid")
++}
++
++// sannResendError handles non-internal errors when a new code is requested. Upstream hides
++// them to not leak information. Only the hourly limit is shown, as in login v2.
++func sannResendError(err error) error {
++	if sannErrorID(err) == sannTooManyCodesID {
++		return err
++	}
++	return nil
++}
++
++// sannLinkExhaustedKey is the lockout text for the password code page (K1245 2a). The code
++// there comes from the link in "Forgot password" or the invitation, not from a code to type.
++const sannLinkExhaustedKey = "Errors.User.Code.LinkExhausted"
++
++// sannLinkCheckError is sannCodeCheckError for the password code page, with the link text.
++func sannLinkCheckError(err error, id string) error {
++	shown := sannCodeCheckError(err, id)
++	if sannErrorID(shown) == sannCodeExhaustedID {
++		return zerrors.ThrowPreconditionFailed(nil, sannCodeExhaustedID, sannLinkExhaustedKey)
++	}
++	return shown
++}
+diff --git a/internal/api/ui/login/sann_code_errors_test.go b/internal/api/ui/login/sann_code_errors_test.go
+new file mode 100644
+index 0000000..d043409
+--- /dev/null
++++ b/internal/api/ui/login/sann_code_errors_test.go
+@@ -0,0 +1,159 @@
++package login
++
++import (
++	"bytes"
++	"go/ast"
++	"go/parser"
++	"go/printer"
++	"go/token"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/text/language"
++
++	"github.com/zitadel/zitadel/internal/api/authz"
++	"github.com/zitadel/zitadel/internal/i18n"
++	"github.com/zitadel/zitadel/internal/renderer"
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++// The texts are the ones decided in K1245 and added to the ZITADEL namespace by patch 0001.
++// The v1 pages localize errors from the LOGIN namespace, so the same texts must be there.
++var sannV1Texts = map[string]map[string]string{
++	"Errors.User.Code.Exhausted": {
++		"en": "This code no longer works. Request a new code.",
++		"ja": "Koden virker ikke lenger. Be om en ny kode.",
++	},
++	// The password code page: the code comes from the link in "Forgot password" or the invitation (K1245 2a).
++	"Errors.User.Code.LinkExhausted": {
++		"en": "This link no longer works. Use Reset Password, or ask for a new invitation.",
++		"ja": "Lenken virker ikke lenger. Bruk Glemt passord, eller be om en ny invitasjon.",
++	},
++	"Errors.User.Code.TooMany": {
++		"en": "Too many codes requested. Try again at the start of the next hour.",
++		"ja": "Du har bedt om for mange koder. Prøv igjen neste klokketime.",
++	},
++	"Errors.User.Code.Invalid": {
++		"en": "Code is invalid",
++		"ja": "無効なコードです",
++	},
++}
++
++// sannV1Message returns what a v1 page shows for err, through the same path as getBaseData.
++func sannV1Message(t *testing.T, err error, lang string) (string, string) {
++	t.Helper()
++	i18n.MustLoadSupportedLanguagesFromDir() // as at startup
++	l := &Login{renderer: &Renderer{Renderer: &renderer.Renderer{}}}
++	r := httptest.NewRequest("POST", "/ui/login/", nil)
++	r = r.WithContext(authz.NewMockContext("instance", "org", "", authz.WithMockDefaultLanguage(language.English)))
++	r.Header.Set("Accept-Language", lang)
++	id, msg, _ := l.getErrorMessage(r, err)
++	return id, msg
++}
++
++func sannCommandErrors() map[string]error {
++	return map[string]error{
++		"exhausted":     zerrors.ThrowPreconditionFailed(nil, "COMMAND-SannKodeBrukt", "Errors.User.Code.Exhausted"),
++		"too many":      zerrors.ThrowPreconditionFailed(nil, "COMMAND-SannForMangeKoder", "Errors.User.Code.TooMany"),
++		"invalid":       zerrors.ThrowInvalidArgument(nil, "COMMAND-Gdsgs", "Errors.User.Code.Invalid"),
++		"conflict":      zerrors.ThrowInvalidArgument(nil, "COMMAND-SannKodeKonflikt", "Errors.User.Code.Invalid"),
++		"not found":     zerrors.ThrowPreconditionFailed(nil, "COMMAND-2M9fs", "Errors.User.Code.NotFound"),
++		"expired":       zerrors.ThrowPreconditionFailed(nil, "CODE-QvUQ4P", "Errors.User.Code.Expired"),
++		"user missing":  zerrors.ThrowNotFound(nil, "COMMAND-sd3fs", "Errors.User.NotFound"),
++		"unknown error": assert.AnError,
++	}
++}
++
++// One row per v1 handler: the upstream error ID it shows for a wrong code, the mapping and
++// lockout text for the code check, and how the resend result reaches the page. Upstream
++// rendered nil on the password page even for internal errors, so only the mapped error may
++// be rendered there.
++var sannV1Handlers = []struct {
++	name, file, check, resend, fallbackID, resendCall string
++	checkCall, exhaustedKey                           string
++	checkError                                        func(error, string) error
++}{
++	{"init user (start code)", "init_user_handler.go", "checkUserInitCode", "resendUserInit", "LOGIN-lk3os", "err = sannResendError(err)", "sannCodeCheckError", "Errors.User.Code.Exhausted", sannCodeCheckError},
++	{"mail verify (email code)", "mail_verify_handler.go", "checkMailCode", "handleMailVerificationCheck", "LOGIN-WSdsg", "err = sannResendError(err)", "sannCodeCheckError", "Errors.User.Code.Exhausted", sannCodeCheckError},
++	{"init password (password code)", "init_password_handler.go", "checkPWCode", "resendPasswordSet", "LOGIN-as3k2", `"", sannResendError(err))`, "sannLinkCheckError", "Errors.User.Code.LinkExhausted", sannLinkCheckError},
++}
++
++func TestSannV1CodeCheckMessage(t *testing.T) {
++	for _, h := range sannV1Handlers {
++		for name, cmdErr := range sannCommandErrors() {
++			t.Run(h.name+"/"+name, func(t *testing.T) {
++				shown := h.checkError(cmdErr, h.fallbackID)
++				for _, lang := range []string{"en", "ja"} {
++					id, msg := sannV1Message(t, shown, lang)
++					if name == "exhausted" {
++						assert.Equal(t, "COMMAND-SannKodeBrukt", id)
++						assert.Equal(t, sannV1Texts[h.exhaustedKey][lang], msg)
++						continue
++					}
++					assert.Equal(t, h.fallbackID, id)
++					assert.Equal(t, sannV1Texts["Errors.User.Code.Invalid"][lang], msg)
++				}
++			})
++		}
++	}
++}
++
++func TestSannV1ResendMessage(t *testing.T) {
++	for _, h := range sannV1Handlers {
++		for name, cmdErr := range sannCommandErrors() {
++			t.Run(h.name+"/"+name, func(t *testing.T) {
++				shown := sannResendError(cmdErr)
++				if name != "too many" {
++					assert.NoError(t, shown, "resend must keep hiding errors other than the hourly limit")
++					return
++				}
++				require.Error(t, shown, "the hourly limit must reach the user")
++				for _, lang := range []string{"en", "ja"} {
++					id, msg := sannV1Message(t, shown, lang)
++					assert.Equal(t, "COMMAND-SannForMangeKoder", id)
++					assert.Equal(t, sannV1Texts["Errors.User.Code.TooMany"][lang], msg)
++				}
++			})
++		}
++	}
++}
++
++// sannFuncSource returns the printed body of a function in a handler file.
++func sannFuncSource(t *testing.T, file, name string) string {
++	t.Helper()
++	fset := token.NewFileSet()
++	f, err := parser.ParseFile(fset, file, nil, 0)
++	require.NoError(t, err)
++	for _, decl := range f.Decls {
++		fn, ok := decl.(*ast.FuncDecl)
++		if !ok || fn.Name.Name != name {
++			continue
++		}
++		var buf bytes.Buffer
++		require.NoError(t, printer.Fprint(&buf, fset, fn.Body))
++		return buf.String()
++	}
++	require.Failf(t, "function not found", "%s in %s", name, file)
++	return ""
++}
++
++// The handlers depend on concrete command and query types, so the call sites are pinned here:
++// each handler passes the command error through the Sann mapping instead of a fixed error.
++func TestSannV1HandlersUseMapping(t *testing.T) {
++	for _, h := range sannV1Handlers {
++		t.Run(h.name, func(t *testing.T) {
++			check := sannFuncSource(t, h.file, h.check)
++			assert.Contains(t, check, h.checkCall+`(err, "`+h.fallbackID+`")`)
++			assert.NotContains(t, check, "Errors.User.Code.Invalid")
++
++			resend := sannFuncSource(t, h.file, h.resend)
++			assert.Contains(t, resend, h.resendCall)
++			assert.NotContains(t, resend, "err = nil")
++			assert.Equal(t, 1, strings.Count(resend, "sannResendError("))
++			assert.NotContains(t, resend, `"", nil)`, "the resend result must be rendered")
++		})
++	}
++}
+diff --git a/internal/api/ui/login/static/i18n/en.yaml b/internal/api/ui/login/static/i18n/en.yaml
+index a75fac4..39a7347 100644
+--- a/internal/api/ui/login/static/i18n/en.yaml
++++ b/internal/api/ui/login/static/i18n/en.yaml
+@@ -489,6 +489,9 @@ Errors:
+       HasNumber: Password must contain number
+       HasSymbol: Password must contain symbol
+     Code:
++      Exhausted: "This code no longer works. Request a new code."
++      LinkExhausted: "This link no longer works. Use Reset Password, or ask for a new invitation."
++      TooMany: "Too many codes requested. Try again at the start of the next hour."
+       Expired: Code is expired
+       Invalid: Code is invalid
+       Empty: Code is empty
+diff --git a/internal/api/ui/login/static/i18n/ja.yaml b/internal/api/ui/login/static/i18n/ja.yaml
+index a96f375..a2f170a 100644
+--- a/internal/api/ui/login/static/i18n/ja.yaml
++++ b/internal/api/ui/login/static/i18n/ja.yaml
+@@ -490,6 +490,9 @@ Errors:
+       HasNumber: パスワードに数字を含める必要があります
+       HasSymbol: パスワードに記号を含める必要があります
+     Code:
++      Exhausted: "Koden virker ikke lenger. Be om en ny kode."
++      LinkExhausted: "Lenken virker ikke lenger. Bruk Glemt passord, eller be om en ny invitasjon."
++      TooMany: "Du har bedt om for mange koder. Prøv igjen neste klokketime."
+       Expired: 有効期限切れのコードです
+       Invalid: 無効なコードです
+       Empty: コードが空です
