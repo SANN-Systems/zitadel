@@ -392,7 +392,15 @@ func (c *Commands) ChangeUserHuman(ctx context.Context, human *ChangeHuman, alg 
 		human.Details = writeModelToObjectDetails(&existingHuman.WriteModel)
 		return nil
 	}
-	err = c.pushAppendAndReduce(ctx, existingHuman, cmds...)
+	if human.Password != nil && human.Password.PasswordCode != "" && human.Password.OldPassword == "" {
+		var events []eventstore.Event
+		events, err = c.sannPushSuccess(ctx, sannV2PasswordCode(existingHuman), cmds...)
+		if err == nil {
+			err = AppendAndReduce(existingHuman, events...)
+		}
+	} else {
+		err = c.pushAppendAndReduce(ctx, existingHuman, cmds...)
+	}
 	if err != nil {
 		return err
 	}
@@ -484,14 +492,7 @@ func (c *Commands) changeUserPassword(ctx context.Context, cmds []eventstore.Com
 	verification := c.setPasswordWithPermission(wm.AggregateID, wm.ResourceOwner)
 	// otherwise check the password code...
 	if password.PasswordCode != "" {
-		verification = c.setPasswordWithVerifyCode(
-			wm.PasswordCodeCreationDate,
-			wm.PasswordCodeExpiry,
-			wm.PasswordCode,
-			wm.PasswordCodeGeneratorID,
-			wm.PasswordCodeVerificationID,
-			password.PasswordCode,
-		)
+		verification = c.setPasswordWithVerifyCode(sannV2PasswordCode(wm), password.PasswordCode)
 	}
 	// ...or old password
 	if password.OldPassword != "" {

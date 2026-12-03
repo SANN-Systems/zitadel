@@ -80,6 +80,7 @@ func HumanPasswordChangedEventMapper(event eventstore.Event) (eventstore.Event, 
 }
 
 type HumanPasswordCodeAddedEvent struct {
+	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
 	eventstore.BaseEvent `json:"-"`
 
 	Code              *crypto.CryptoValue     `json:"code,omitempty"`

@@ -144,6 +144,8 @@ Errors:
       Reserved: "Username is already taken"
       Empty: "Username is empty"
     Code:
+      Exhausted: "This code no longer works. Request a new code."
+      TooMany: "Too many codes requested. Try again at the start of the next hour."
       Empty: "Code is empty"
       NotFound: "Code not found"
       Expired: "Code is expired"

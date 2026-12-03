@@ -252,6 +252,7 @@ func HumanRegisteredEventMapper(event eventstore.Event) (eventstore.Event, error
 }
 
 type HumanInitialCodeAddedEvent struct {
+	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
 	eventstore.BaseEvent `json:"-"`
 	Code                 *crypto.CryptoValue `json:"code,omitempty"`
 	Expiry               time.Duration       `json:"expiry,omitempty"`
@@ -361,9 +362,13 @@ func HumanInitializedCheckSucceededEventMapper(event eventstore.Event) (eventsto
 
 type HumanInitializedCheckFailedEvent struct {
 	eventstore.BaseEvent `json:"-"`
+	SannGeneration       uint64 `json:"sannGeneration,omitempty"`
 }
 
 func (e *HumanInitializedCheckFailedEvent) Payload() interface{} {
+	if e.SannGeneration != 0 {
+		return e
+	}
 	return nil
 }
 
@@ -382,9 +387,13 @@ func NewHumanInitializedCheckFailedEvent(ctx context.Context, aggregate *eventst
 }
 
 func HumanInitializedCheckFailedEventMapper(event eventstore.Event) (eventstore.Event, error) {
-	return &HumanInitializedCheckFailedEvent{
-		BaseEvent: *eventstore.BaseEventFromRepo(event),
-	}, nil
+	e := &HumanInitializedCheckFailedEvent{BaseEvent: *eventstore.BaseEventFromRepo(event)}
+	if len(event.DataAsBytes()) > 0 {
+		if err := event.Unmarshal(e); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
 }
 
 type HumanInviteCodeAddedEvent struct {

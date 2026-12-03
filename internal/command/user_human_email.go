@@ -3,8 +3,6 @@ package command
 import (
 	"context"
 
-	"github.com/zitadel/logging"
-
 	"github.com/zitadel/zitadel/internal/crypto"
 	"github.com/zitadel/zitadel/internal/domain"
 	"github.com/zitadel/zitadel/internal/eventstore"
@@ -81,11 +79,9 @@ func (c *Commands) VerifyHumanEmail(ctx context.Context, userID, code, resourceo
 	}
 
 	userAgg := UserAggregateFromWriteModel(&existingCode.WriteModel)
-	err = crypto.VerifyCode(existingCode.CodeCreationDate, existingCode.CodeExpiry, existingCode.Code, code, emailCodeGenerator.Alg())
+	err = c.sannVerifyCode(ctx, sannEmailCode(existingCode), code, emailCodeGenerator.Alg())
 	if err != nil {
-		_, err = c.eventstore.Push(ctx, user.NewHumanEmailVerificationFailedEvent(ctx, userAgg))
-		logging.WithFields("userID", userAgg.ID).OnError(err).Error("NewHumanEmailVerificationFailedEvent push failed")
-		return nil, zerrors.ThrowInvalidArgument(err, "COMMAND-Gdsgs", "Errors.User.Code.Invalid")
+		return nil, sannVerificationError(err, "COMMAND-Gdsgs")
 	}
 	commands := []eventstore.Command{
 		user.NewHumanEmailVerifiedEvent(ctx, userAgg),
@@ -97,7 +93,7 @@ func (c *Commands) VerifyHumanEmail(ctx context.Context, userID, code, resourceo
 		}
 		commands = append(commands, passwordCommand)
 	}
-	pushedEvents, err := c.eventstore.Push(ctx, commands...)
+	pushedEvents, err := c.sannPushSuccess(ctx, sannEmailCode(existingCode), commands...)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +130,7 @@ func (c *Commands) CreateHumanEmailVerificationCode(ctx context.Context, userID,
 	if authRequestID == "" {
 		authRequestID = existingEmail.AuthRequestID
 	}
-	pushedEvents, err := c.eventstore.Push(ctx, user.NewHumanEmailCodeAddedEvent(ctx, userAgg, emailCode.Code, emailCode.Expiry, c.loginPaths.DefaultEmailCodeURLTemplate(ctx), false, authRequestID))
+	pushedEvents, err := c.sannPushCode(ctx, "email", sannV1PublicRequest(ctx), user.NewHumanEmailCodeAddedEvent(ctx, userAgg, emailCode.Code, emailCode.Expiry, c.loginPaths.DefaultEmailCodeURLTemplate(ctx), false, authRequestID))
 	if err != nil {
 		return nil, err
 	}

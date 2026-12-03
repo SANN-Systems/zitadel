@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 
-	"github.com/zitadel/logging"
-
 	"github.com/zitadel/zitadel/internal/crypto"
 	"github.com/zitadel/zitadel/internal/domain"
 	"github.com/zitadel/zitadel/internal/eventstore"
@@ -186,6 +184,10 @@ func (c *Commands) sendUserEmailCodeWithGeneratorEvents(ctx context.Context, use
 	if err = cmd.AddGeneratedCode(ctx, gen, urlTmpl, returnCode); err != nil {
 		return nil, err
 	}
+	cmd.limitCode, err = c.sannLoginClient(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return cmd, nil
 }
 
@@ -221,7 +223,9 @@ type UserEmailEvents struct {
 	events     []eventstore.Command
 	model      *HumanEmailWriteModel
 
-	plainCode *string
+	limitCode    bool
+	verifiedCode *sannCode
+	plainCode    *string
 }
 
 // NewUserEmailEvents constructs a UserEmailEvents with a Human Email Write Model,
@@ -300,19 +304,24 @@ func (c *UserEmailEvents) VerifyCode(ctx context.Context, code string, gen crypt
 		return zerrors.ThrowInvalidArgument(nil, "COMMAND-Fia4a", "Errors.User.Code.Empty")
 	}
 
-	err := crypto.VerifyCode(c.model.CodeCreationDate, c.model.CodeExpiry, c.model.Code, code, gen.Alg())
-	if err == nil {
-		c.events = append(c.events, user.NewHumanEmailVerifiedEvent(ctx, c.aggregate))
-		return nil
+	if err := (&Commands{eventstore: c.eventstore}).sannVerifyCode(ctx, sannEmailCode(c.model), code, gen.Alg()); err != nil {
+		return sannVerificationError(err, "COMMAND-eis9R")
 	}
-	_, err = c.eventstore.Push(ctx, user.NewHumanEmailVerificationFailedEvent(ctx, c.aggregate))
-	logging.WithFields("id", "COMMAND-Zoo6b", "userID", c.aggregate.ID).OnError(err).Error("NewHumanEmailVerificationFailedEvent push failed")
-	return zerrors.ThrowInvalidArgument(err, "COMMAND-eis9R", "Errors.User.Code.Invalid")
+	verified := sannEmailCode(c.model)
+	c.verifiedCode = &verified
+	c.events = append(c.events, user.NewHumanEmailVerifiedEvent(ctx, c.aggregate))
+	return nil
 }
 
 // Push all events to the eventstore and Reduce them into the Model.
 func (c *UserEmailEvents) Push(ctx context.Context) (*domain.Email, error) {
-	pushedEvents, err := c.eventstore.Push(ctx, c.events...)
+	var pushedEvents []eventstore.Event
+	var err error
+	if c.verifiedCode != nil {
+		pushedEvents, err = (&Commands{eventstore: c.eventstore}).sannPushSuccess(ctx, *c.verifiedCode, c.events...)
+	} else {
+		pushedEvents, err = (&Commands{eventstore: c.eventstore}).sannPushCode(ctx, "email", c.limitCode, c.events...)
+	}
 	if err != nil {
 		return nil, err
 	}

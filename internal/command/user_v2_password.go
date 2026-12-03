@@ -71,7 +71,15 @@ func (c *Commands) requestPasswordReset(ctx context.Context, userID string, retu
 	if returnCode {
 		plainCode = &passwordCode.Plain
 	}
-	if err = c.pushAppendAndReduce(ctx, model, cmd); err != nil {
+	public, err := c.sannLoginClient(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	events, err := c.sannPushCode(ctx, "password", public, cmd)
+	if err == nil {
+		err = AppendAndReduce(model, events...)
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 	return writeModelToObjectDetails(&model.WriteModel), plainCode, nil
