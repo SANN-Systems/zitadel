@@ -1,0 +1,1763 @@
+diff --git a/cmd/start/sann_p4_policy_first_test.go b/cmd/start/sann_p4_policy_first_test.go
+new file mode 100644
+index 0000000..bdf417b
+--- /dev/null
++++ b/cmd/start/sann_p4_policy_first_test.go
+@@ -0,0 +1,30 @@
++package start
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The policy check must be the first thing startZitadel does. With an empty config any later step
++// dereferences nil, so a missing check shows up as a recovered panic and fails as an assertion.
++func TestSannP4StartChecksPolicyFirst(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "policy.json")
++	if err := os.WriteFile(path, []byte(`{"org":"sann"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SANN_P4_POLICY", path)
++	err := func() (err error) {
++		defer func() {
++			if r := recover(); r != nil {
++				t.Errorf("start continued past an invalid SANN_P4_POLICY: %v", r)
++			}
++		}()
++		return startZitadel(context.Background(), &Config{}, "", nil)
++	}()
++	if err == nil || !strings.Contains(err.Error(), "SANN_P4_POLICY") {
++		t.Errorf("start must stop with a SANN_P4_POLICY error, got %v", err)
++	}
++}
+diff --git a/cmd/start/sann_p4_test.go b/cmd/start/sann_p4_test.go
+new file mode 100644
+index 0000000..1d1d915
+--- /dev/null
++++ b/cmd/start/sann_p4_test.go
+@@ -0,0 +1,24 @@
++package start
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// A configured but broken P4 policy must stop the start before any database or API work.
++func TestStartStopsOnInvalidSannP4Policy(t *testing.T) {
++	for _, policy := range []string{`{"org":"sann"}`, `null`, `{"organisation":"sann"}`} {
++		path := filepath.Join(t.TempDir(), "policy.json")
++		if err := os.WriteFile(path, []byte(policy), 0600); err != nil {
++			t.Fatal(err)
++		}
++		t.Setenv("SANN_P4_POLICY", path)
++		err := startZitadel(context.Background(), &Config{}, "", nil)
++		if err == nil || !strings.Contains(err.Error(), "SANN_P4_POLICY") {
++			t.Fatalf("start must stop on policy %s, got %v", policy, err)
++		}
++	}
++}
+diff --git a/cmd/start/start.go b/cmd/start/start.go
+index 667ebee..0ac26ab 100644
+--- a/cmd/start/start.go
++++ b/cmd/start/start.go
+@@ -111,6 +111,7 @@ import (
+ 	"github.com/zitadel/zitadel/internal/notification"
+ 	"github.com/zitadel/zitadel/internal/query"
+ 	"github.com/zitadel/zitadel/internal/queue"
++	"github.com/zitadel/zitadel/internal/sannp4"
+ 	"github.com/zitadel/zitadel/internal/serviceping"
+ 	"github.com/zitadel/zitadel/internal/static"
+ 	es_v4 "github.com/zitadel/zitadel/internal/v2/eventstore"
+@@ -172,6 +173,10 @@ type Server struct {
+ }
+ 
+ func startZitadel(ctx context.Context, config *Config, masterKey string, server chan<- *Server) error {
++	// A configured but broken P4 policy must stop the start, not deny writes at runtime.
++	if err := sannp4.CheckPolicy(); err != nil {
++		return err
++	}
+ 	showBasicInformation(config)
+ 
+ 	i18n.MustLoadSupportedLanguagesFromDir()
+diff --git a/internal/api/grpc/server/connect_middleware/execution_interceptor.go b/internal/api/grpc/server/connect_middleware/execution_interceptor.go
+index a7f2ac8..c05405d 100644
+--- a/internal/api/grpc/server/connect_middleware/execution_interceptor.go
++++ b/internal/api/grpc/server/connect_middleware/execution_interceptor.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/zitadel/zitadel/internal/crypto"
+ 	"github.com/zitadel/zitadel/internal/execution"
+ 	target_domain "github.com/zitadel/zitadel/internal/execution/target"
++	"github.com/zitadel/zitadel/internal/sannp4"
+ 	"github.com/zitadel/zitadel/internal/telemetry/tracing"
+ )
+ 
+@@ -36,6 +37,11 @@ func ExecutionHandler(alg crypto.EncryptionAlgorithm, activeSigningKey execution
+ 				return nil, err
+ 			}
+ 
++			body, err := protojson.Marshal(handledReq.Any().(proto.Message))
++			if err != nil {
++				return nil, err
++			}
++			ctx = sannp4.WithRequest(ctx, req.Spec().Procedure, body)
+ 			response, err := handler(ctx, handledReq)
+ 			if err != nil {
+ 				return nil, err
+diff --git a/internal/api/grpc/server/middleware/execution_interceptor.go b/internal/api/grpc/server/middleware/execution_interceptor.go
+index b034d93..0c5897e 100644
+--- a/internal/api/grpc/server/middleware/execution_interceptor.go
++++ b/internal/api/grpc/server/middleware/execution_interceptor.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/zitadel/zitadel/internal/crypto"
+ 	"github.com/zitadel/zitadel/internal/execution"
+ 	target_domain "github.com/zitadel/zitadel/internal/execution/target"
++	"github.com/zitadel/zitadel/internal/sannp4"
+ 	"github.com/zitadel/zitadel/internal/telemetry/tracing"
+ )
+ 
+@@ -27,6 +28,11 @@ func ExecutionHandler(alg crypto.EncryptionAlgorithm, activeSigningKey execution
+ 			return nil, err
+ 		}
+ 
++		body, err := protojson.Marshal(handledReq.(proto.Message))
++		if err != nil {
++			return nil, err
++		}
++		ctx = sannp4.WithRequest(ctx, info.FullMethod, body)
+ 		response, err := handler(ctx, handledReq)
+ 		if err != nil {
+ 			return nil, err
+diff --git a/internal/api/ui/login/mfa_init_sms.go b/internal/api/ui/login/mfa_init_sms.go
+index bcacdba..f5de3af 100644
+--- a/internal/api/ui/login/mfa_init_sms.go
++++ b/internal/api/ui/login/mfa_init_sms.go
+@@ -4,6 +4,7 @@ import (
+ 	"net/http"
+ 
+ 	"github.com/zitadel/zitadel/internal/domain"
++	"github.com/zitadel/zitadel/internal/sannp4"
+ )
+ 
+ const (
+@@ -84,6 +85,7 @@ func (l *Login) handleRegisterSMSCheck(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	ctx := setUserContext(r.Context(), authReq.UserID, authReq.UserOrgID)
++	ctx = sannp4.WithRequest(ctx, "/sann.login.v1/FirstPhone", []byte(`{}`))
+ 	// save the current state
+ 	data := &smsInitData{Phone: formData.Phone, CountryCode: formData.CountryCode}
+ 
+diff --git a/internal/command/sann_p4_samspill_postgres_test.go b/internal/command/sann_p4_samspill_postgres_test.go
+new file mode 100644
+index 0000000..398028a
+--- /dev/null
++++ b/internal/command/sann_p4_samspill_postgres_test.go
+@@ -0,0 +1,143 @@
++package command
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/stretchr/testify/require"
++
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	esql "github.com/zitadel/zitadel/internal/eventstore/repository/sql"
++	v3 "github.com/zitadel/zitadel/internal/eventstore/v3"
++	"github.com/zitadel/zitadel/internal/repository/user"
++)
++
++// sannP4SetPolicy writes a complete P4 policy for org and sets SANN_P4_POLICY for this test only.
++// The fixture user belongs to "sann-org".
++func sannP4SetPolicy(t *testing.T, org string) {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "policy.json")
++	policy := `{"org":"` + org + `","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`
++	require.NoError(t, os.WriteFile(path, []byte(policy), 0600))
++	t.Setenv("SANN_P4_POLICY", path)
++}
++
++func (f *sannFixture) verified(t *testing.T) int {
++	t.Helper()
++	var count int
++	err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_id=$2 AND event_type=$3`, f.agg.InstanceID, f.agg.ID, user.HumanEmailVerifiedType).Scan(&count)
++	require.NoError(t, err)
++	return count
++}
++
++// S1: with patch 0001 and P4 together, a correct email code for a person in the P4 org is
++// reserved in its own push, and the success push is then denied by P4. The attempt is used.
++func TestSannP4EmailVerificationInP4OrgPostgres(t *testing.T) {
++	t.Run("person-org", func(t *testing.T) {
++		f := newSannFixture(t)
++		sannP4SetPolicy(t, f.agg.ResourceOwner)
++		g := f.email(t)
++		var mu sync.Mutex
++		var pushes [][]eventstore.EventType
++		f.intercept(func(_ context.Context, _ database.ContextQueryExecuter, cmds []eventstore.Command) {
++			types := make([]eventstore.EventType, 0, len(cmds))
++			for _, c := range cmds {
++				types = append(types, c.Type())
++			}
++			mu.Lock()
++			pushes = append(pushes, types)
++			mu.Unlock()
++		})
++		err := f.verify("email", "a")
++		require.ErrorContains(t, err, "SANN-P4")
++		require.Equal(t, [][]eventstore.EventType{{user.HumanEmailVerificationFailedType}, {user.HumanEmailVerifiedType}}, pushes,
++			"reservation and success must be separate pushes")
++		require.Zero(t, f.verified(t), "P4 must deny the email verification")
++		require.Equal(t, 1, f.count(t, user.HumanEmailVerificationFailedType, g), "the attempt is used")
++		var reservations int
++		err = f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.unique_constraints WHERE instance_id=$1 AND unique_type='sann_code_attempt'`, f.agg.InstanceID).Scan(&reservations)
++		require.NoError(t, err)
++		require.Equal(t, 1, reservations, "the reservation is committed before P4 denies the success")
++	})
++	t.Run("other-org", func(t *testing.T) {
++		f := newSannFixture(t)
++		sannP4SetPolicy(t, "sann-p4-annen-org")
++		f.email(t)
++		require.NoError(t, f.verify("email", "a"), "users outside the P4 org verify as before")
++		require.Equal(t, 1, f.verified(t))
++	})
++}
++
++// S4: replaces T10 variant 8 when a policy is set. P4 takes the user lock before the sequence
++// is computed, so a concurrent attempt waits for a held success instead of colliding on events2_pkey.
++func TestSannP4ConcurrentAttemptsSerializePostgres(t *testing.T) {
++	f := newSannFixture(t)
++	sannP4SetPolicy(t, "sann-p4-annen-org")
++	g := f.email(t)
++	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++	defer cancel()
++	f.ctx = ctx
++	const lockID = 435529
++	control, err := f.db.DB.Conn(ctx)
++	require.NoError(t, err)
++	defer control.Close()
++	_, err = control.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID)
++	require.NoError(t, err)
++	defer control.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
++	_, err = f.db.DB.ExecContext(ctx, `CREATE OR REPLACE FUNCTION eventstore.sann_p4_hold_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_type='user.human.email.verified' THEN PERFORM pg_advisory_xact_lock(435529); END IF; RETURN NEW; END $$; CREATE TRIGGER sann_p4_hold_success BEFORE INSERT ON eventstore.events2 FOR EACH ROW EXECUTE FUNCTION eventstore.sann_p4_hold_success()`)
++	require.NoError(t, err)
++	defer func() {
++		control.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
++		cancel()
++		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
++		defer stop()
++		f.db.DB.ExecContext(cleanup, `DROP TRIGGER IF EXISTS sann_p4_hold_success ON eventstore.events2; DROP FUNCTION IF EXISTS eventstore.sann_p4_hold_success()`)
++	}()
++	var collisions atomic.Int32
++	pusher := sannAfterPusher{Pusher: v3.NewEventstore(f.db), after: func(events []eventstore.Event, err error) ([]eventstore.Event, error) {
++		var pgErr *pgconn.PgError
++		if errors.As(err, &pgErr) && pgErr.ConstraintName == "events2_pkey" {
++			collisions.Add(1)
++		}
++		return events, err
++	}}
++	f.c.eventstore = sannTestEventstore(pusher, esql.NewPostgres(f.db))
++	waiting := func(n int) {
++		t.Helper()
++		var waiters int
++		deadline := time.Now().Add(5 * time.Second)
++		for time.Now().Before(deadline) {
++			require.NoError(t, f.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid=l.database WHERE d.datname=current_database() AND l.locktype='advisory' AND NOT l.granted`).Scan(&waiters))
++			if waiters >= n {
++				break
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++		require.Equal(t, n, waiters)
++	}
++	first := make(chan error, 1)
++	go func() { first <- f.verify("email", "a") }()
++	waiting(1) // the success holds the P4 user lock after its sequence was assigned
++	second := make(chan error, 1)
++	go func() { second <- f.verify("email", "wrong") }()
++	waiting(2) // the second reservation waits for the user lock, before its sequence is computed
++	_, err = control.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, lockID)
++	require.NoError(t, err)
++	require.NoError(t, sannResult(t, first))
++	require.Error(t, sannResult(t, second))
++	require.Zero(t, collisions.Load(), "the P4 lock must prevent the events2_pkey collision")
++	require.Equal(t, 2, f.count(t, user.HumanEmailVerificationFailedType, g), "both attempts are counted")
++	require.Equal(t, 1, f.verified(t))
++	var success, reservation uint64
++	require.NoError(t, f.db.DB.QueryRow(`SELECT sequence FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_id=$2 AND event_type=$3`, f.agg.InstanceID, f.agg.ID, user.HumanEmailVerifiedType).Scan(&success))
++	require.NoError(t, f.db.DB.QueryRow(`SELECT max(sequence) FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_id=$2 AND event_type=$3`, f.agg.InstanceID, f.agg.ID, user.HumanEmailVerificationFailedType).Scan(&reservation))
++	require.Greater(t, reservation, success, "the waiting reservation gets the next sequence after the held success")
++}
+diff --git a/internal/command/user_sann_code_postgres_test.go b/internal/command/user_sann_code_postgres_test.go
+index 53f0b3b..0fe8391 100644
+--- a/internal/command/user_sann_code_postgres_test.go
++++ b/internal/command/user_sann_code_postgres_test.go
+@@ -639,6 +639,11 @@ func TestSannT10OtherInvalidationsPostgres(t *testing.T) {
+ // Pause the real INSERT after PostgreSQL has assigned its sequence. A lock
+ // commits at that exact sequence, forcing events2_pkey, rollback and a new TX.
+ func TestSannT10Events2PrimaryKeyRetryPostgres(t *testing.T) {
++	if os.Getenv("SANN_P4_POLICY") != "" {
++		// With a P4 policy the held success owns the user lock, so the forced events2_pkey
++		// collision cannot happen. TestSannP4ConcurrentAttemptsSerializePostgres covers this case.
++		t.Skip("T10 variant 8 runs only without SANN_P4_POLICY")
++	}
+ 	f := newSannFixture(t)
+ 	g := f.email(t)
+ 	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
+diff --git a/internal/command/user_v2_human.go b/internal/command/user_v2_human.go
+index d935b4a..b4baf5d 100644
+--- a/internal/command/user_v2_human.go
++++ b/internal/command/user_v2_human.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/zitadel/zitadel/internal/domain"
+ 	"github.com/zitadel/zitadel/internal/eventstore"
+ 	"github.com/zitadel/zitadel/internal/repository/user"
++	"github.com/zitadel/zitadel/internal/sannp4"
+ 	"github.com/zitadel/zitadel/internal/telemetry/tracing"
+ 	"github.com/zitadel/zitadel/internal/zerrors"
+ )
+@@ -389,6 +390,11 @@ func (c *Commands) ChangeUserHuman(ctx context.Context, human *ChangeHuman, alg
+ 	}
+ 
+ 	if len(cmds) == 0 {
++		if human.Email != nil || human.Phone != nil || human.Username != nil {
++			if err := sannp4.RejectContactNoop(existingHuman.ResourceOwner); err != nil {
++				return err
++			}
++		}
+ 		human.Details = writeModelToObjectDetails(&existingHuman.WriteModel)
+ 		return nil
+ 	}
+diff --git a/internal/eventstore/aggregate.go b/internal/eventstore/aggregate.go
+index 836bde7..426d08d 100644
+--- a/internal/eventstore/aggregate.go
++++ b/internal/eventstore/aggregate.go
+@@ -65,7 +65,7 @@ func AggregateFromWriteModelCtx(
+ 	typ AggregateType,
+ 	version Version,
+ ) *Aggregate {
+-	return NewAggregate(
++	a := NewAggregate(
+ 		ctx,
+ 		wm.AggregateID,
+ 		typ,
+@@ -73,6 +73,8 @@ func AggregateFromWriteModelCtx(
+ 		WithResourceOwner(wm.ResourceOwner),
+ 		WithInstanceID(wm.InstanceID),
+ 	)
++	a.SannP4ReadSequence = wm.ProcessedSequence
++	return a
+ }
+ 
+ // Aggregate is the basic implementation of Aggregater
+@@ -87,6 +89,8 @@ type Aggregate struct {
+ 	InstanceID string `json:"instanceId"`
+ 	// Version is the semver this aggregate represents
+ 	Version Version `json:"version"`
++	// SannP4ReadSequence binds first-phone verification to the command's write-model snapshot.
++	SannP4ReadSequence uint64 `json:"-"`
+ }
+ 
+ // AggregateType is the object name
+diff --git a/internal/eventstore/v3/push.go b/internal/eventstore/v3/push.go
+index 92fccdf..bf3300b 100644
+--- a/internal/eventstore/v3/push.go
++++ b/internal/eventstore/v3/push.go
+@@ -61,6 +61,9 @@ func (es *Eventstore) writeCommands(ctx context.Context, client database.Context
+ 		return nil, err
+ 	}
+ 
++	if err = sannP4Guard(ctx, tx, commands); err != nil {
++		return nil, err
++	}
+ 	events, err := writeEvents(ctx, tx, commands)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/eventstore/v3/push_without_func.go b/internal/eventstore/v3/push_without_func.go
+index 454ff0e..02f0f62 100644
+--- a/internal/eventstore/v3/push_without_func.go
++++ b/internal/eventstore/v3/push_without_func.go
+@@ -47,6 +47,9 @@ func (es *Eventstore) pushWithoutFunc(ctx context.Context, client database.Conte
+ 	var (
+ 		sequences []*latestSequence
+ 	)
++	if err = sannP4Guard(ctx, tx, commands); err != nil {
++		return nil, err
++	}
+ 	sequences, err = latestSequences(ctx, tx, commands)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/eventstore/v3/sann_p4.go b/internal/eventstore/v3/sann_p4.go
+new file mode 100644
+index 0000000..7da7771
+--- /dev/null
++++ b/internal/eventstore/v3/sann_p4.go
+@@ -0,0 +1,409 @@
++package eventstore
++
++import (
++	"context"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"slices"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/zitadel/zitadel/internal/api/authz"
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/sannp4"
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++type sannP4Policy = sannp4.Policy
++
++type sannP4State struct {
++	Human          bool
++	State          string
++	Email          string
++	Phone          string
++	PhoneVerified  bool
++	Deleted        bool
++	Journal        sannP4Journal
++	Owner          string
++	Revision       uint64
++	OrderRevision  uint64
++	PhoneRevision  uint64
++	OpenInvitation bool
++}
++
++type sannP4Journal struct {
++	Original   string       `json:"original"`
++	SMS        string       `json:"sms"`
++	Delete     bool         `json:"delete"`
++	Invitation bool         `json:"invitation"`
++	Order      *sannP4Order `json:"order"`
++}
++
++type sannP4Order struct {
++	ID      string          `json:"id"`
++	Method  string          `json:"method"`
++	Request json.RawMessage `json:"request"`
++	Field   string          `json:"field"`
++	Old     string          `json:"old"`
++	Expires int64           `json:"expires"`
++}
++
++func sannP4Denied() error {
++	return zerrors.ThrowPermissionDenied(nil, "SANN-P4", "Errors.PermissionDenied")
++}
++
++// The hook is inside BOTH push transactions. Every user write takes the same lock, including
++// deletion, metadata and creation. Lock ordering also covers multi-user domain-policy pushes.
++func sannP4Guard(ctx context.Context, tx database.Tx, commands []eventstore.Command) error {
++	p, configured, err := sannp4.LoadPolicy()
++	if !configured {
++		return nil
++	}
++	if err != nil {
++		// Startup checks the policy. A policy broken later fails closed only for protected writes,
++		// so logins and other writes in the instance keep working.
++		for _, c := range commands {
++			if c.Aggregate().Type != "user" {
++				continue
++			}
++			if contact, journal, err := sannP4Classify(c); err != nil || contact || journal {
++				return sannP4Denied()
++			}
++		}
++	}
++	groups := make(map[string][]eventstore.Command)
++	for _, c := range commands {
++		if c.Aggregate().Type == "user" {
++			if c.Aggregate().InstanceID == "" {
++				c.Aggregate().InstanceID = authz.GetInstance(ctx).InstanceID()
++			}
++			key := c.Aggregate().InstanceID + ":" + c.Aggregate().ID
++			groups[key] = append(groups[key], c)
++		}
++	}
++	keys := make([]string, 0, len(groups))
++	for key := range groups {
++		keys = append(keys, key)
++	}
++	sort.Strings(keys)
++	// Every user write takes the lock whenever a policy is configured, also under a broken policy and
++	// during bootstrap. A contact decision made under the lock can then never miss a concurrent
++	// state change, deletion marker or code rotation.
++	for _, key := range keys {
++		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 741018))", key); err != nil {
++			return sannP4Denied()
++		}
++	}
++	// Broken policy: only unprotected writes got here. Empty policy: isolated bootstrap, before the person org exists.
++	if err != nil || p.Org == "" {
++		return nil
++	}
++	actor := authz.GetCtxData(ctx).UserID
++	for _, key := range keys {
++		cmds := groups[key]
++		a := cmds[0].Aggregate()
++		human, owner, err := sannP4Owner(ctx, tx, a.InstanceID, a.ID)
++		if err != nil {
++			return sannP4Denied()
++		}
++		if !human || owner != p.Org {
++			continue
++		} // Existing humans only; never trust command owner for scoping.
++		contact, phoneContact := false, false
++		for _, c := range cmds {
++			isContact, journal, err := sannP4Classify(c)
++			if err != nil || journal && (actor == "" || actor != p.Journal) {
++				return sannP4Denied()
++			}
++			contact = contact || isContact
++			phoneContact = phoneContact || strings.HasPrefix(string(c.Type()), "user.human.phone.")
++		}
++		if !contact {
++			continue
++		}
++		// Only contact writes need the replayed state.
++		s, err := sannP4Read(ctx, tx, a.InstanceID, a.ID, p.Journal)
++		if err != nil {
++			return sannP4Denied()
++		}
++		r := sannp4.FromContext(ctx)
++		if sannP4OrderMatches(p, s, actor, a.ID, r.Method, r.Body) {
++			// A fixed namespace, no owner tags: ordinary user cleanup must never release a consumed order.
++			_, err := tx.ExecContext(ctx, `INSERT INTO eventstore.unique_constraints (instance_id, unique_type, unique_field) VALUES ($1, 'sann_p4_order', $2)`, a.InstanceID, s.Journal.Order.ID)
++			if err != nil {
++				return sannP4Denied()
++			}
++			continue
++		}
++		if phoneContact && s.PhoneRevision > a.SannP4ReadSequence || !sannP4Allowed(p, s, actor, a.ID, r.Method, r.Body) {
++			return sannP4Denied()
++		}
++	}
++	return nil
++}
++
++// sannP4Classify reports whether a user command changes contact data, or writes the P4 journal
++// namespace (sann.p4.* metadata or removing all metadata).
++func sannP4Classify(c eventstore.Command) (contact, journal bool, err error) {
++	data, err := eventstore.EventData(c)
++	if err != nil {
++		return false, false, err
++	}
++	var meta struct {
++		Key string `json:"key"`
++	}
++	if len(data) > 0 {
++		if err := json.Unmarshal(data, &meta); err != nil {
++			return false, false, err
++		}
++	}
++	typ := string(c.Type())
++	return sannP4Contact(typ), strings.HasPrefix(meta.Key, "sann.p4.") || typ == "user.metadata.removed.all", nil
++}
++
++func sannP4Contact(typ string) bool {
++	switch typ {
++	case "user.human.email.changed", "user.human.email.verified", "user.human.phone.changed", "user.human.phone.verified", "user.human.phone.removed", "user.username.changed", "user.domain.claimed":
++		return true
++	}
++	return false
++}
++
++var sannP4HumanTypes = []string{"user.human.added", "user.human.selfregistered", "user.added", "user.selfregistered"}
++
++// sannP4ReplayTypes are the exact event types reduce reacts to. Every phone event moves PhoneRevision.
++// An explicit list (no LIKE or ranges) keeps the filter an index condition under any collation.
++var sannP4ReplayTypes = append([]string{
++	"user.human.phone.changed", "user.human.phone.removed", "user.human.phone.verified",
++	"user.human.phone.verification.failed", "user.human.phone.code.added", "user.human.phone.code.sent",
++	"user.phone.changed", "user.phone.removed", "user.phone.verified",
++	"user.phone.verification.failed", "user.phone.code.added", "user.phone.code.sent",
++	"user.human.initialization.code.added", "user.initialization.code.added",
++	"user.human.initialization.check.succeeded", "user.initialization.check.succeeded",
++	"user.human.email.changed", "user.email.changed", "user.human.email.verified", "user.email.verified",
++	"user.username.changed", "user.domain.claimed",
++	"user.deactivated", "user.locked", "user.reactivated", "user.unlocked", "user.removed",
++	"user.metadata.set", "user.metadata.removed", "user.metadata.removed.all", "user.human.invite.code.added",
++}, sannP4HumanTypes...)
++
++func sannP4Relevant(typ string) bool {
++	return slices.Contains(sannP4ReplayTypes, typ)
++}
++
++func sannP4SQLList(types []string) string {
++	return "'" + strings.Join(types, "','") + "'"
++}
++
++// The lists are constants from this file; es_wm (aggregate_id, instance_id, aggregate_type, event_type) serves both.
++var (
++	sannP4OwnerQuery = `SELECT (SELECT owner FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_type='user' AND aggregate_id=$2 ORDER BY sequence DESC LIMIT 1), ` +
++		`EXISTS (SELECT 1 FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_type='user' AND aggregate_id=$2 AND event_type IN (` + sannP4SQLList(sannP4HumanTypes) + `))`
++	sannP4ReplayQuery = `SELECT sequence, owner, event_type, payload, creator FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_type='user' AND aggregate_id=$2 ` +
++		`AND event_type IN (` + sannP4SQLList(sannP4ReplayTypes) + `) ORDER BY sequence`
++)
++
++// sannP4Owner gives the same Human and Owner as a full replay: any human creation, and the latest owner.
++func sannP4Owner(ctx context.Context, tx database.Tx, instance, uid string) (human bool, owner string, err error) {
++	rows, err := tx.QueryContext(ctx, sannP4OwnerQuery, instance, uid)
++	if err != nil {
++		return false, "", err
++	}
++	defer rows.Close()
++	if !rows.Next() {
++		return false, "", errors.Join(sql.ErrNoRows, rows.Err())
++	}
++	var o sql.NullString
++	if err := rows.Scan(&o, &human); err != nil {
++		return false, "", err
++	}
++	return human, o.String, rows.Close()
++}
++
++func sannP4Read(ctx context.Context, tx database.Tx, instance, uid, journal string) (s sannP4State, err error) {
++	rows, err := tx.QueryContext(ctx, sannP4ReplayQuery, instance, uid)
++	if err != nil {
++		return s, err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var seq uint64
++		var owner, typ, creator string
++		var raw []byte
++		if err := rows.Scan(&seq, &owner, &typ, &raw, &creator); err != nil {
++			return s, err
++		}
++		if err := s.reduce(seq, owner, typ, raw, creator, journal); err != nil {
++			return s, err
++		}
++	}
++	return s, rows.Err()
++}
++
++func (s *sannP4State) reduce(seq uint64, owner, typ string, raw []byte, creator, journal string) error {
++	var data struct {
++		Email string `json:"email"`
++		Phone string `json:"phone"`
++		Key   string `json:"key"`
++		Value string `json:"value"`
++	}
++	if len(raw) > 0 && string(raw) != "null" {
++		if err := json.Unmarshal(raw, &data); err != nil {
++			return err
++		}
++	}
++	s.Owner = owner
++	// Normalize historical v1 events when replaying existing users.
++	if strings.HasPrefix(typ, "user.email.") || strings.HasPrefix(typ, "user.phone.") {
++		typ = strings.Replace(typ, "user.", "user.human.", 1)
++	}
++	if strings.HasPrefix(typ, "user.human.phone.") {
++		s.PhoneRevision = seq
++	}
++	switch typ {
++	case "user.human.added", "user.human.selfregistered", "user.added", "user.selfregistered":
++		s.Human, s.State, s.Email, s.Phone = true, "active", data.Email, data.Phone
++	case "user.human.initialization.code.added", "user.initialization.code.added":
++		s.State = "initial"
++	case "user.human.initialization.check.succeeded", "user.initialization.check.succeeded":
++		s.State = "active"
++	case "user.human.email.changed":
++		s.Email = data.Email
++	case "user.human.phone.changed":
++		s.Phone, s.PhoneVerified = data.Phone, false
++	case "user.human.phone.verified":
++		s.PhoneVerified = true
++	case "user.human.phone.removed":
++		s.Phone, s.PhoneVerified = "", false
++	case "user.deactivated":
++		s.State = "inactive"
++	case "user.locked":
++		s.State = "locked"
++	case "user.reactivated", "user.unlocked":
++		s.State = "active"
++	case "user.removed":
++		s.State = "removed"
++	case "user.metadata.set":
++		if data.Key == "sann.sletting" {
++			s.Deleted = true
++			s.Revision = seq
++		}
++		if data.Key == "sann.p4.journal" && journal != "" && creator == journal {
++			decoded, err := base64.StdEncoding.DecodeString(data.Value)
++			if err != nil {
++				return err
++			}
++			var next sannP4Journal
++			if err := json.Unmarshal(decoded, &next); err != nil {
++				return err
++			}
++			s.Journal = next
++			s.OrderRevision = s.Revision
++		}
++	case "user.human.invite.code.added":
++		s.OpenInvitation = true
++	case "user.metadata.removed", "user.metadata.removed.all":
++		if data.Key == "sann.sletting" || typ == "user.metadata.removed.all" {
++			s.Deleted, s.Revision = false, seq
++		}
++		if creator == journal && journal != "" && (data.Key == "sann.p4.journal" || typ == "user.metadata.removed.all") {
++			s.Journal, s.OrderRevision = sannP4Journal{}, 0
++		}
++	}
++	if sannP4Contact(typ) || typ == "user.deactivated" || typ == "user.locked" || typ == "user.reactivated" || typ == "user.unlocked" || typ == "user.removed" {
++		s.Revision = seq
++	}
++	return nil
++}
++
++func sannP4OrderMatches(p sannP4Policy, s sannP4State, actor, uid, method string, raw json.RawMessage) bool {
++	b := s.Journal.Order
++	if actor == "" || actor != p.Finalizer || s.State != "active" || s.Deleted || b == nil || b.ID == "" || b.Expires <= time.Now().Unix() || s.Revision != s.OrderRevision {
++		return false
++	}
++	if method != "/zitadel.user.v2.UserService/UpdateUser" || b.Method != method {
++		return false
++	}
++	var actual, expected map[string]any
++	if json.Unmarshal(raw, &actual) != nil || json.Unmarshal(b.Request, &expected) != nil {
++		return false
++	}
++	a, _ := json.Marshal(actual)
++	e, _ := json.Marshal(expected)
++	if string(a) != string(e) || actual["userId"] != uid {
++		return false
++	}
++	for key := range actual {
++		if key != "userId" && key != "human" && key != "username" {
++			return false
++		}
++	}
++	human, ok := actual["human"].(map[string]any)
++	if !ok || len(human) != 1 {
++		return false
++	}
++	contact, ok := human[b.Field].(map[string]any)
++	if !ok || len(contact) != 2 || contact["isVerified"] != true {
++		return false
++	}
++	value, ok := contact[b.Field].(string)
++	if !ok || value == "" {
++		return false
++	}
++	if username, exists := actual["username"]; exists && (b.Field != "email" || username != value) {
++		return false
++	}
++	return b.Field == "email" && b.Old == s.Email || b.Field == "phone" && b.Old == s.Phone
++}
++
++func sannP4Allowed(p sannP4Policy, s sannP4State, actor, uid, method string, raw json.RawMessage) bool {
++	if actor == "" {
++		return false
++	}
++	var r struct {
++		Phone      string          `json:"phone"`
++		Verified   bool            `json:"isVerified"`
++		Email      string          `json:"email"`
++		ReturnCode json.RawMessage `json:"returnCode"`
++	}
++	if json.Unmarshal(raw, &r) != nil {
++		return false
++	}
++	v2 := strings.HasPrefix(method, "/zitadel.user.v2.UserService/")
++	op := method[strings.LastIndex(method, "/")+1:]
++	if actor == p.Deletion && v2 && s.Deleted && s.Journal.Delete && (s.State == "inactive" || s.State == "locked") {
++		return op == "RemovePhone" || op == "SetEmail" && r.Verified && strings.HasSuffix(r.Email, "@slettet.invalid")
++	}
++	if s.Deleted {
++		return false
++	}
++	if actor == p.Live && v2 && s.State == "inactive" && s.Journal.Original != "" && !s.Journal.Invitation && !s.OpenInvitation {
++		original := s.Journal.Original
++		migration := fmt.Sprintf("%x@migrering.invalid", sha256.Sum256([]byte(original)))
++		if op == "SetEmail" {
++			return r.ReturnCode != nil && !r.Verified && (s.Email == original || s.Email == migration) && (r.Email == original || r.Email == migration)
++		}
++		if op == "VerifyEmail" {
++			return s.Email == original
++		}
++	}
++	if !s.PhoneVerified && (actor == p.Kart || actor == p.Live) && v2 {
++		if op == "SetPhone" {
++			if r.Verified {
++				return actor == p.Live && s.State == "inactive" && r.Phone == s.Journal.SMS && r.Phone != ""
++			}
++			return true
++		}
++		return op == "VerifyPhone"
++	}
++	if !s.PhoneVerified && actor == uid {
++		return method == "/zitadel.auth.v1.AuthService/SetMyPhone" || method == "/zitadel.auth.v1.AuthService/VerifyMyPhone" ||
++			method == "/zitadel.user.v2.UserService/VerifyPhone" || method == "/sann.login.v1/FirstPhone"
++	}
++	return false
++}
+diff --git a/internal/eventstore/v3/sann_p4_maling_test.go b/internal/eventstore/v3/sann_p4_maling_test.go
+new file mode 100644
+index 0000000..3b30907
+--- /dev/null
++++ b/internal/eventstore/v3/sann_p4_maling_test.go
+@@ -0,0 +1,214 @@
++package eventstore
++
++import (
++	"bytes"
++	"context"
++	"database/sql"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sort"
++	"testing"
++	"time"
++
++	_ "github.com/jackc/pgx/v5/stdlib"
++
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/repository/user"
++)
++
++// TestSannP4GuardLatency measures the guard against a real, disposable Postgres with the upstream
++// events2 schema. It never runs in ordinary test runs: set SANN_P4_MALING_DSN to a throwaway database.
++func TestSannP4GuardLatency(t *testing.T) {
++	db := sannP4MalingDB(t)
++	ctx := context.Background()
++	// Background: 2 000 other users with 100 events each, so the index is not trivially small.
++	seed(t, db, "bakgrunn-", 2000, 100)
++	sizes := []int{100, 1000, 10000, 50000, 100000}
++	for _, n := range sizes {
++		seed(t, db, fmt.Sprintf("konto-%d-", n), 1, n)
++	}
++	if _, err := db.ExecContext(ctx, "ANALYZE eventstore.events2"); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(t.TempDir(), "policy.json")
++	policy := `{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`
++	if err := os.WriteFile(path, []byte(policy), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SANN_P4_POLICY", path)
++	t.Logf("| hendelser | innlogging p50 | innlogging p95 | kontakt p50 | kontakt p95 |")
++	t.Logf("|---:|---:|---:|---:|---:|")
++	for _, n := range sizes {
++		a := &eventstore.Aggregate{ID: fmt.Sprintf("konto-%d-0", n), Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++		login := measure(t, db, user.NewHumanPasswordCheckSucceededEvent(ctx, a, nil))
++		contact := measure(t, db, user.NewHumanEmailChangedEvent(ctx, a, "ny@example.invalid"))
++		t.Logf("| %d | %s | %s | %s | %s |", n, login[0], login[1], contact[0], contact[1])
++		assertSameAsFullReplay(t, db, a.ID)
++	}
++}
++
++// assertSameAsFullReplay proves on real Postgres that the owner lookup and the filtered replay
++// give the same state as replaying every event of the user.
++func assertSameAsFullReplay(t *testing.T, db *sql.DB, uid string) {
++	t.Helper()
++	ctx := context.Background()
++	tx, err := db.BeginTx(ctx, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tx.Rollback()
++	rows, err := tx.QueryContext(ctx, `SELECT sequence, owner, event_type, payload, creator FROM eventstore.events2 WHERE instance_id='instance' AND aggregate_type='user' AND aggregate_id=$1 ORDER BY sequence`, uid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var full sannP4State
++	for rows.Next() {
++		var seq uint64
++		var owner, typ, creator string
++		var raw []byte
++		if err := rows.Scan(&seq, &owner, &typ, &raw, &creator); err != nil {
++			t.Fatal(err)
++		}
++		if err := full.reduce(seq, owner, typ, raw, creator, "journal"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	rows.Close()
++	filtered, err := sannP4Read(ctx, tx, "instance", uid, "journal")
++	if err != nil {
++		t.Fatal(err)
++	}
++	human, owner, err := sannP4Owner(ctx, tx, "instance", uid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if filtered != full || human != full.Human || owner != full.Owner {
++		t.Fatalf("%s: filtered %+v (%v, %s) differs from full %+v", uid, filtered, human, owner, full)
++	}
++}
++
++// sannP4MalingDB opens the throwaway database and recreates the upstream events2 schema.
++func sannP4MalingDB(t *testing.T) *sql.DB {
++	t.Helper()
++	dsn := os.Getenv("SANN_P4_MALING_DSN")
++	if dsn == "" {
++		t.Skip("SANN_P4_MALING_DSN er ikke satt")
++	}
++	db, err := sql.Open("pgx", dsn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { db.Close() })
++	ctx := context.Background()
++	schema, err := os.ReadFile("../../../cmd/initialise/sql/08_events_table.sql")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, stmt := range []string{"DROP SCHEMA IF EXISTS eventstore CASCADE", "CREATE SCHEMA eventstore", string(schema[:bytes.Index(schema, []byte("CREATE OR REPLACE"))]),
++		`CREATE TABLE eventstore.unique_constraints (instance_id TEXT, unique_type TEXT, unique_field TEXT, PRIMARY KEY (instance_id, unique_type, unique_field))`} {
++		if _, err := db.ExecContext(ctx, stmt); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return db
++}
++
++// A write allowed under a broken policy must wait for the user lock held by a transaction that
++// decided under the valid policy, so that decision cannot miss a concurrent state change.
++func TestSannP4PolicyErrorWaitsForUserLock(t *testing.T) {
++	db := sannP4MalingDB(t)
++	ctx := context.Background()
++	seed(t, db, "samtidig-", 1, 10)
++	path := filepath.Join(t.TempDir(), "policy.json")
++	t.Setenv("SANN_P4_POLICY", path)
++	write := func(policy string) {
++		if err := os.WriteFile(path, []byte(policy), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(`{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`)
++	a := &eventstore.Aggregate{ID: "samtidig-0", Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++	first, err := db.BeginTx(ctx, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer first.Rollback()
++	if err := sannP4Guard(ctx, first, []eventstore.Command{user.NewHumanPasswordCheckSucceededEvent(ctx, a, nil)}); err != nil {
++		t.Fatal(err)
++	}
++	write(`{"org":`)
++	second, err := db.BeginTx(ctx, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer second.Rollback()
++	done := make(chan error, 1)
++	go func() { done <- sannP4Guard(ctx, second, []eventstore.Command{user.NewUserDeactivatedEvent(ctx, a)}) }()
++	select {
++	case err := <-done:
++		t.Fatalf("write under broken policy did not wait for the user lock (err %v)", err)
++	case <-time.After(500 * time.Millisecond):
++	}
++	if err := first.Commit(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("deactivation must pass under a broken policy: %v", err)
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("write did not continue after the lock was released")
++	}
++}
++
++// seed writes realistic user histories: creation, then login, token and sign-out events with
++// upstream-sized payloads, a phone code now and then and a metadata write every 1 000 events.
++func seed(t *testing.T, db *sql.DB, prefix string, users, events int) {
++	t.Helper()
++	_, err := db.Exec(`
++INSERT INTO eventstore.events2 (instance_id, aggregate_type, aggregate_id, event_type, sequence, revision, created_at, payload, creator, owner, position, in_tx_order)
++SELECT 'instance', 'user', $1 || u, k.typ, s, 1, now(), p.payload, 'creator', 'sann', s, 0
++FROM generate_series(0, $2 - 1) u, generate_series(1, $3) s,
++LATERAL (SELECT CASE
++  WHEN s = 1 THEN 'user.human.added'
++  WHEN s % 1000 = 0 THEN 'user.metadata.set'
++  WHEN s % 500 = 0 THEN 'user.human.phone.code.added'
++  WHEN s % 3 = 0 THEN 'user.token.added'
++  WHEN s % 3 = 1 THEN 'user.human.password.check.succeeded'
++  ELSE 'user.human.signed.out' END AS typ) k,
++LATERAL (SELECT CASE k.typ
++  WHEN 'user.human.added' THEN '{"userName":"person@example.invalid","email":"person@example.invalid","phone":"+12025550100"}'::jsonb
++  WHEN 'user.metadata.set' THEN '{"key":"sann.annet","value":"dmVyZGk="}'::jsonb
++  WHEN 'user.human.phone.code.added' THEN '{"code":{"cryptoType":0,"algorithm":"aes","keyId":"k","crypted":"AAAAAAAAAAAAAAAAAAAAAAAA"},"expiry":300000000000}'::jsonb
++  WHEN 'user.token.added' THEN ('{"tokenId":"' || md5(s::text) || '","applicationId":"app","userAgentId":"agent","refreshTokenID":"","audience":["app","project"],"scopes":["openid","profile","email","urn:zitadel:iam:org:project:id:zitadel:aud"],"expiration":"2026-11-09T12:00:00Z","preferredLanguage":"nb","reason":"auth_request","actor":null,"authTime":"2026-11-08T12:00:00Z","authMethodsReferences":["password","pwd"]}')::jsonb
++  ELSE '{"userAgentID":"agent","userAgent":{"fingerprintID":"agent","remoteIP":"192.0.2.10","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15","header":{"accept-language":["nb-NO,nb;q=0.9"]}},"authMethods":["password"]}'::jsonb
++  END AS payload) p`, prefix, users, events)
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++// measure runs the guard 30 times in its own transaction, as the push path does, and returns p50 and p95.
++func measure(t *testing.T, db *sql.DB, cmd eventstore.Command) [2]time.Duration {
++	t.Helper()
++	ctx := context.Background()
++	var runs []time.Duration
++	for i := 0; i < 31; i++ {
++		tx, err := db.BeginTx(ctx, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		start := time.Now()
++		_ = sannP4Guard(ctx, tx, []eventstore.Command{cmd})
++		if i > 0 { // the first run warms the cache
++			runs = append(runs, time.Since(start))
++		}
++		if err := tx.Rollback(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	sort.Slice(runs, func(i, j int) bool { return runs[i] < runs[j] })
++	return [2]time.Duration{runs[len(runs)/2].Round(10 * time.Microsecond), runs[len(runs)*95/100].Round(10 * time.Microsecond)}
++}
+diff --git a/internal/eventstore/v3/sann_p4_push_without_func_test.go b/internal/eventstore/v3/sann_p4_push_without_func_test.go
+new file mode 100644
+index 0000000..2834bb0
+--- /dev/null
++++ b/internal/eventstore/v3/sann_p4_push_without_func_test.go
+@@ -0,0 +1,46 @@
++package eventstore
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/repository/user"
++)
++
++// S5: the push path used before setup step 39 has the same guard as the function-based path.
++// A protected contact write for a person in the P4 org is denied there too; outside the org it passes.
++func TestSannP4PushWithoutFuncGuardsContactPostgres(t *testing.T) {
++	db := sannP4MalingDB(t)
++	ctx := context.Background()
++	seed(t, db, "uten-funksjon-", 1, 10)
++	seed(t, db, "utenfor-", 1, 10)
++	if _, err := db.ExecContext(ctx, `UPDATE eventstore.events2 SET owner='annen' WHERE aggregate_id='utenfor-0'`); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(t.TempDir(), "policy.json")
++	if err := os.WriteFile(path, []byte(`{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SANN_P4_POLICY", path)
++	es := NewEventstore(&database.DB{DB: db})
++	push := func(id, owner string) error {
++		tx, err := db.BeginTx(ctx, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer tx.Rollback()
++		a := &eventstore.Aggregate{ID: id, Type: "user", InstanceID: "instance", ResourceOwner: owner, Version: "v2"}
++		_, err = es.pushWithoutFunc(ctx, tx, user.NewHumanEmailChangedEvent(ctx, a, "ny@example.invalid"))
++		return err
++	}
++	if err := push("uten-funksjon-0", "sann"); err == nil {
++		t.Fatal("a protected contact write in the P4 org must be denied without the push function")
++	}
++	if err := push("utenfor-0", "annen"); err != nil {
++		t.Fatalf("a contact write outside the P4 org must pass: %v", err)
++	}
++}
+diff --git a/internal/eventstore/v3/sann_p4_test.go b/internal/eventstore/v3/sann_p4_test.go
+new file mode 100644
+index 0000000..052e9f3
+--- /dev/null
++++ b/internal/eventstore/v3/sann_p4_test.go
+@@ -0,0 +1,332 @@
++package eventstore
++
++import (
++	"context"
++	"encoding/json"
++	"github.com/DATA-DOG/go-sqlmock"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/repository/user"
++	"go/ast"
++	"go/parser"
++	"go/token"
++	"maps"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestSannP4OrderRejectsStaleStateAndExtraWrites(t *testing.T) {
++	r := json.RawMessage(`{"userId":"person","human":{"phone":{"phone":"+12025550101","isVerified":true}}}`)
++	p := sannP4Policy{Finalizer: "finalizer"}
++	s := sannP4State{State: "active", Phone: "+12025550100", Revision: 7, OrderRevision: 7, Journal: sannP4Journal{Order: &sannP4Order{
++		ID: "order", Method: "/zitadel.user.v2.UserService/UpdateUser", Request: r, Field: "phone", Old: "+12025550100", Expires: time.Now().Add(time.Minute).Unix(),
++	}}}
++	if !sannP4OrderMatches(p, s, "finalizer", "person", s.Journal.Order.Method, r) {
++		t.Fatal("fresh order must match")
++	}
++	s.Revision++
++	if sannP4OrderMatches(p, s, "finalizer", "person", s.Journal.Order.Method, r) {
++		t.Fatal("stale order must not match")
++	}
++	s.Revision--
++	s.Journal.Order.Request = json.RawMessage(`{"userId":"person","human":{"password":{"password":"synthetic"}}}`)
++	if sannP4OrderMatches(p, s, "finalizer", "person", s.Journal.Order.Method, s.Journal.Order.Request) {
++		t.Fatal("an order cannot authorize password writes")
++	}
++}
++
++func TestSannP4GuardReadsCurrentStateUnderLock(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "policy.json")
++	if err := os.WriteFile(path, []byte(`{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SANN_P4_POLICY", path)
++	db, mock, err := sqlmock.New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	mock.ExpectBegin()
++	tx, _ := db.Begin()
++	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs("instance:person").WillReturnResult(sqlmock.NewResult(0, 1))
++	mock.ExpectQuery(`SELECT \(SELECT owner`).WithArgs("instance", "person").WillReturnRows(
++		sqlmock.NewRows([]string{"owner", "human"}).AddRow("sann", true))
++	mock.ExpectQuery("SELECT sequence.*event_type IN").WithArgs("instance", "person").WillReturnRows(
++		sqlmock.NewRows([]string{"sequence", "owner", "event_type", "payload", "creator"}).
++			AddRow(1, "sann", "user.human.added", []byte(`{"email":"old@example.invalid"}`), "admin"))
++	a := &eventstore.Aggregate{ID: "person", Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++	err = sannP4Guard(context.Background(), tx, []eventstore.Command{user.NewHumanEmailChangedEvent(context.Background(), a, "new@example.invalid")})
++	if err == nil {
++		t.Fatal("direct contact change must fail after reading current state")
++	}
++	if err := mock.ExpectationsWereMet(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestSannP4PhoneRevisionIncludesCodeRotation(t *testing.T) {
++	s := sannP4State{}
++	if err := s.reduce(22, "sann", "user.human.phone.code.added", []byte(`{}`), "person", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if s.PhoneRevision != 22 {
++		t.Fatal("a stale verification must not survive code rotation")
++	}
++}
++
++func TestSannP4JournalCannotHideOpenInvitation(t *testing.T) {
++	s := sannP4State{}
++	if err := s.reduce(1, "sann", "user.human.invite.code.added", []byte(`{}`), "admin", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.reduce(2, "sann", "user.metadata.set", []byte(`{"key":"sann.p4.journal","value":"e30="}`), "journal", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if !s.OpenInvitation {
++		t.Fatal("current invitation state must survive journal replacement")
++	}
++}
++
++func TestSannP4ReplacingJournalRevokesOldEvidence(t *testing.T) {
++	s := sannP4State{Journal: sannP4Journal{SMS: "+12025550101", Original: "old@example.invalid"}}
++	if err := s.reduce(2, "sann", "user.metadata.set", []byte(`{"key":"sann.p4.journal","value":"e30="}`), "journal", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if s.Journal.SMS != "" || s.Journal.Original != "" {
++		t.Fatal("replacement must revoke omitted evidence")
++	}
++}
++
++func TestSannP4RemovingJournalRevokesEvidence(t *testing.T) {
++	s := sannP4State{Journal: sannP4Journal{SMS: "+12025550101"}}
++	if err := s.reduce(2, "sann", "user.metadata.removed", []byte(`{"key":"sann.p4.journal"}`), "journal", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if s.Journal.SMS != "" {
++		t.Fatal("removing journal must revoke evidence")
++	}
++}
++
++func TestSannP4DeletionMarkerTracksCurrentMetadata(t *testing.T) {
++	s := sannP4State{Deleted: true, Revision: 3}
++	if err := s.reduce(4, "sann", "user.metadata.removed", []byte(`{"key":"sann.sletting"}`), "admin", "journal"); err != nil {
++		t.Fatal(err)
++	}
++	if s.Deleted || s.Revision != 4 {
++		t.Fatal("marker removal must update current state and invalidate older orders")
++	}
++}
++
++func TestSannP4DirectEmailDenied(t *testing.T) {
++	s := sannP4State{Human: true, State: "active", Email: "old@example.invalid"}
++	r := json.RawMessage(`{"userId":"person","email":"new@example.invalid","isVerified":true}`)
++	if sannP4Allowed(sannP4Policy{}, s, "person", "person", "/zitadel.user.v2.UserService/SetEmail", r) {
++		t.Fatal("direct email change must be denied")
++	}
++}
++
++func TestSannP4ImportBinding(t *testing.T) {
++	p := sannP4Policy{Live: "live"}
++	s := sannP4State{State: "inactive", Email: "a@example.invalid", Journal: sannP4Journal{Original: "a@example.invalid"}}
++	r := json.RawMessage(`{"userId":"person","email":"a@example.invalid","returnCode":{}}`)
++	m := "/zitadel.user.v2.UserService/SetEmail"
++	if !sannP4Allowed(p, s, "live", "person", m, r) {
++		t.Fatal("journaled import must be allowed")
++	}
++	s.Journal.Invitation = true
++	if sannP4Allowed(p, s, "live", "person", m, r) {
++		t.Fatal("open invitation must block import")
++	}
++	s.Journal.Invitation = false
++	s.State = "active"
++	if sannP4Allowed(p, s, "live", "person", m, r) {
++		t.Fatal("active account must block import")
++	}
++}
++
++func TestSannP4DeletionBoundToJournalStateAndActor(t *testing.T) {
++	p := sannP4Policy{Deletion: "deletion"}
++	s := sannP4State{Human: true, State: "inactive", Deleted: true, Journal: sannP4Journal{Delete: true}}
++	r := json.RawMessage(`{"userId":"person","email":"gone@slettet.invalid","isVerified":true}`)
++	m := "/zitadel.user.v2.UserService/SetEmail"
++	if !sannP4Allowed(p, s, "deletion", "person", m, r) {
++		t.Fatal("journaled deletion must be allowed")
++	}
++	s.State = "active"
++	if sannP4Allowed(p, s, "deletion", "person", m, r) {
++		t.Fatal("active deletion must be denied")
++	}
++	s.State = "inactive"
++	if sannP4Allowed(p, s, "kart", "person", m, r) {
++		t.Fatal("wrong actor must be denied")
++	}
++}
++
++func TestSannP4FirstPhone(t *testing.T) {
++	p := sannP4Policy{Kart: "kart", Live: "live"}
++	s := sannP4State{Human: true, State: "active"}
++	r := json.RawMessage(`{"userId":"person","phone":"+12025550101","returnCode":{}}`)
++	method := "/zitadel.user.v2.UserService/SetPhone"
++	if !sannP4Allowed(p, s, "kart", "person", method, r) {
++		t.Fatal("first phone must be allowed")
++	}
++	s.PhoneVerified = true
++	if sannP4Allowed(p, s, "kart", "person", method, r) {
++		t.Fatal("verified phone must be protected")
++	}
++}
++
++func sannP4PolicyFile(t *testing.T, content string) {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "policy.json")
++	if content != "" {
++		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Setenv("SANN_P4_POLICY", path)
++}
++
++// A broken policy must not stop logins and other writes in the whole instance. It must still
++// stop the protected contact and journal writes. Allowed writes keep the user lock, so a concurrent
++// contact decision made under a valid policy cannot miss them.
++func TestSannP4InvalidPolicyOnlyDeniesProtectedWrites(t *testing.T) {
++	a := &eventstore.Aggregate{ID: "person", Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++	ctx := context.Background()
++	for name, policy := range map[string]string{"missing": "", "invalid": `{"org":`, "incomplete": `{"org":"sann","journal":"journal"}`,
++		"null": `null`, "unknown fields only": `{"organisation":"sann"}`} {
++		t.Run(name, func(t *testing.T) {
++			sannP4PolicyFile(t, policy)
++			db, mock, err := sqlmock.New()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer db.Close()
++			mock.ExpectBegin()
++			tx, _ := db.Begin()
++			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs("instance:person").WillReturnResult(sqlmock.NewResult(0, 1))
++			if err := sannP4Guard(ctx, tx, []eventstore.Command{user.NewHumanPasswordCheckSucceededEvent(ctx, a, nil)}); err != nil {
++				t.Fatalf("login write must pass: %v", err)
++			}
++			for _, c := range []eventstore.Command{
++				user.NewHumanEmailChangedEvent(ctx, a, "new@example.invalid"),
++				user.NewMetadataSetEvent(ctx, a, "sann.p4.journal", []byte("e30=")),
++				user.NewMetadataRemovedAllEvent(ctx, a),
++			} {
++				if err := sannP4Guard(ctx, tx, []eventstore.Command{c}); err == nil {
++					t.Fatalf("%s must be denied", c.Type())
++				}
++			}
++			if err := mock.ExpectationsWereMet(); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++// Logins and other non-contact writes in the P4 org must not replay the whole history under the lock.
++func TestSannP4NonContactWriteSkipsReplay(t *testing.T) {
++	sannP4PolicyFile(t, `{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`)
++	db, mock, err := sqlmock.New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	mock.ExpectBegin()
++	tx, _ := db.Begin()
++	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs("instance:person").WillReturnResult(sqlmock.NewResult(0, 1))
++	mock.ExpectQuery(`SELECT \(SELECT owner`).WithArgs("instance", "person").WillReturnRows(
++		sqlmock.NewRows([]string{"owner", "human"}).AddRow("sann", true))
++	a := &eventstore.Aggregate{ID: "person", Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++	ctx := context.Background()
++	if err := sannP4Guard(ctx, tx, []eventstore.Command{user.NewHumanPasswordCheckSucceededEvent(ctx, a, nil)}); err != nil {
++		t.Fatalf("login write must pass without replay: %v", err)
++	}
++	if err := mock.ExpectationsWereMet(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// The contact replay only reads event types the reducer uses. Every other upstream user event type
++// must leave the replayed state unchanged, so the filter cannot hide state.
++func TestSannP4ReplayFilterCoversReducer(t *testing.T) {
++	payload := []byte(`{"email":"x@example.invalid","phone":"+12025550199","key":"sann.p4.journal","value":"e30="}`)
++	for _, typ := range append(sannP4UpstreamUserTypes, "user.email.changed", "user.email.verified", "user.phone.changed", "user.phone.code.added") {
++		if sannP4Relevant(typ) {
++			continue
++		}
++		before := sannP4State{Human: true, State: "active", Email: "a@example.invalid", Phone: "+12025550100", Owner: "sann", Revision: 3, PhoneRevision: 2}
++		after := before
++		if err := after.reduce(99, "sann", typ, payload, "journal", "journal"); err != nil {
++			continue // an undecodable irrelevant payload would only fail the old full replay
++		}
++		if after != before {
++			t.Errorf("%s changes replay state but is filtered out", typ)
++		}
++	}
++}
++
++// The generated type list must follow upstream, so a new user event type cannot slip past the filter test.
++// On a Zitadel upgrade this fails until sann_p4_typer_test.go is regenerated (see the patch's drift routine).
++func TestSannP4UpstreamTypeListIsCurrent(t *testing.T) {
++	fset := token.NewFileSet()
++	want := map[string]bool{}
++	files, _ := filepath.Glob("../../repository/user/*.go")
++	for _, f := range files {
++		if strings.HasSuffix(f, "_test.go") {
++			continue
++		}
++		file, err := parser.ParseFile(fset, f, nil, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, d := range file.Decls {
++			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.CONST {
++				for _, spec := range g.Specs {
++					for _, n := range spec.(*ast.ValueSpec).Names {
++						if n.IsExported() && strings.HasSuffix(n.Name, "Type") && n.Name != "AggregateType" {
++							want[n.Name] = true
++						}
++					}
++				}
++			}
++		}
++	}
++	file, err := parser.ParseFile(fset, "sann_p4_typer_test.go", nil, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := map[string]bool{}
++	ast.Inspect(file, func(n ast.Node) bool {
++		if sel, ok := n.(*ast.SelectorExpr); ok {
++			got[sel.Sel.Name] = true
++		}
++		return true
++	})
++	if len(want) == 0 || !maps.Equal(want, got) {
++		t.Fatalf("sann_p4_typer_test.go is stale: upstream has %d types, list has %d", len(want), len(got))
++	}
++}
++
++// The isolated bootstrap policy `{}` writes without checks, but still serializes user writes.
++func TestSannP4BootstrapPolicyKeepsUserLock(t *testing.T) {
++	sannP4PolicyFile(t, `{}`)
++	db, mock, err := sqlmock.New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	mock.ExpectBegin()
++	tx, _ := db.Begin()
++	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs("instance:person").WillReturnResult(sqlmock.NewResult(0, 1))
++	a := &eventstore.Aggregate{ID: "person", Type: "user", InstanceID: "instance", ResourceOwner: "sann"}
++	ctx := context.Background()
++	if err := sannP4Guard(ctx, tx, []eventstore.Command{user.NewHumanEmailChangedEvent(ctx, a, "new@example.invalid")}); err != nil {
++		t.Fatalf("bootstrap write must pass: %v", err)
++	}
++	if err := mock.ExpectationsWereMet(); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/internal/eventstore/v3/sann_p4_typer_test.go b/internal/eventstore/v3/sann_p4_typer_test.go
+new file mode 100644
+index 0000000..2922e46
+--- /dev/null
++++ b/internal/eventstore/v3/sann_p4_typer_test.go
+@@ -0,0 +1,148 @@
++package eventstore
++
++import "github.com/zitadel/zitadel/internal/repository/user"
++
++// All upstream user event types, generated from internal/repository/user for the replay-filter test.
++var sannP4UpstreamUserTypes = []string{
++	string(user.HumanAddedType),
++	string(user.HumanAddressChangedType),
++	string(user.HumanAvatarAddedType),
++	string(user.HumanAvatarRemovedType),
++	string(user.HumanEmailChangedType),
++	string(user.HumanEmailCodeAddedType),
++	string(user.HumanEmailCodeSentType),
++	string(user.HumanEmailConfirmURLAddedType),
++	string(user.HumanEmailVerificationFailedType),
++	string(user.HumanEmailVerifiedType),
++	string(user.HumanInitialCodeAddedType),
++	string(user.HumanInitialCodeSentType),
++	string(user.HumanInitializedCheckFailedType),
++	string(user.HumanInitializedCheckSucceededType),
++	string(user.HumanInviteCheckFailedType),
++	string(user.HumanInviteCheckSucceededType),
++	string(user.HumanInviteCodeAddedType),
++	string(user.HumanInviteCodeSentType),
++	string(user.HumanMFAInitSkippedType),
++	string(user.HumanMFAOTPAddedType),
++	string(user.HumanMFAOTPCheckFailedType),
++	string(user.HumanMFAOTPCheckReusedType),
++	string(user.HumanMFAOTPCheckSucceededType),
++	string(user.HumanMFAOTPRemovedType),
++	string(user.HumanMFAOTPVerifiedType),
++	string(user.HumanOTPEmailAddedType),
++	string(user.HumanOTPEmailCheckFailedType),
++	string(user.HumanOTPEmailCheckSucceededType),
++	string(user.HumanOTPEmailCodeAddedType),
++	string(user.HumanOTPEmailCodeSentType),
++	string(user.HumanOTPEmailRemovedType),
++	string(user.HumanOTPSMSAddedType),
++	string(user.HumanOTPSMSCheckFailedType),
++	string(user.HumanOTPSMSCheckSucceededType),
++	string(user.HumanOTPSMSCodeAddedType),
++	string(user.HumanOTPSMSCodeSentType),
++	string(user.HumanOTPSMSRemovedType),
++	string(user.HumanPasswordChangedType),
++	string(user.HumanPasswordChangeSentType),
++	string(user.HumanPasswordCheckFailedType),
++	string(user.HumanPasswordCheckSucceededType),
++	string(user.HumanPasswordCodeAddedType),
++	string(user.HumanPasswordCodeCheckFailedType),
++	string(user.HumanPasswordCodeSentType),
++	string(user.HumanPasswordHashUpdatedType),
++	string(user.HumanPasswordlessInitCodeAddedType),
++	string(user.HumanPasswordlessInitCodeCheckFailedType),
++	string(user.HumanPasswordlessInitCodeCheckSucceededType),
++	string(user.HumanPasswordlessInitCodeRequestedType),
++	string(user.HumanPasswordlessInitCodeSentType),
++	string(user.HumanPasswordlessTokenAddedType),
++	string(user.HumanPasswordlessTokenBeginLoginType),
++	string(user.HumanPasswordlessTokenCheckFailedType),
++	string(user.HumanPasswordlessTokenCheckSucceededType),
++	string(user.HumanPasswordlessTokenRemovedType),
++	string(user.HumanPasswordlessTokenSignCountChangedType),
++	string(user.HumanPasswordlessTokenVerifiedType),
++	string(user.HumanPhoneChangedType),
++	string(user.HumanPhoneCodeAddedType),
++	string(user.HumanPhoneCodeSentType),
++	string(user.HumanPhoneRemovedType),
++	string(user.HumanPhoneVerificationFailedType),
++	string(user.HumanPhoneVerifiedType),
++	string(user.HumanProfileChangedType),
++	string(user.HumanRecoveryCodeCheckFailedType),
++	string(user.HumanRecoveryCodeCheckSucceededType),
++	string(user.HumanRecoveryCodesAddedType),
++	string(user.HumanRecoveryCodesRemovedType),
++	string(user.HumanRefreshTokenAddedType),
++	string(user.HumanRefreshTokenRemovedType),
++	string(user.HumanRefreshTokenRenewedType),
++	string(user.HumanRegisteredType),
++	string(user.HumanSignedOutType),
++	string(user.HumanU2FTokenAddedType),
++	string(user.HumanU2FTokenBeginLoginType),
++	string(user.HumanU2FTokenCheckFailedType),
++	string(user.HumanU2FTokenCheckSucceededType),
++	string(user.HumanU2FTokenRemovedType),
++	string(user.HumanU2FTokenSignCountChangedType),
++	string(user.HumanU2FTokenVerifiedType),
++	string(user.MachineAddedEventType),
++	string(user.MachineChangedEventType),
++	string(user.MachineKeyAddedEventType),
++	string(user.MachineKeyRemovedEventType),
++	string(user.MachineSecretHashUpdatedType),
++	string(user.MachineSecretRemovedType),
++	string(user.MachineSecretSetType),
++	string(user.MetadataRemovedAllType),
++	string(user.MetadataRemovedType),
++	string(user.MetadataSetType),
++	string(user.PersonalAccessTokenAddedType),
++	string(user.PersonalAccessTokenRemovedType),
++	string(user.UniqueUserIDPLinkType),
++	string(user.UserDeactivatedType),
++	string(user.UserDomainClaimedSentType),
++	string(user.UserDomainClaimedType),
++	string(user.UserIDPExternalIDMigratedType),
++	string(user.UserIDPExternalUsernameChangedType),
++	string(user.UserIDPLinkAddedType),
++	string(user.UserIDPLinkCascadeRemovedType),
++	string(user.UserIDPLinkRemovedType),
++	string(user.UserIDPLoginCheckSucceededType),
++	string(user.UserImpersonatedType),
++	string(user.UserLockedType),
++	string(user.UserReactivatedType),
++	string(user.UserRemovedType),
++	string(user.UserTokenAddedType),
++	string(user.UserTokenRemovedType),
++	string(user.UserUnlockedType),
++	string(user.UserUserNameChangedType),
++	string(user.UserV1AddedType),
++	string(user.UserV1AddressChangedType),
++	string(user.UserV1EmailChangedType),
++	string(user.UserV1EmailCodeAddedType),
++	string(user.UserV1EmailCodeSentType),
++	string(user.UserV1EmailVerificationFailedType),
++	string(user.UserV1EmailVerifiedType),
++	string(user.UserV1InitialCodeAddedType),
++	string(user.UserV1InitialCodeSentType),
++	string(user.UserV1InitializedCheckFailedType),
++	string(user.UserV1InitializedCheckSucceededType),
++	string(user.UserV1MFAInitSkippedType),
++	string(user.UserV1MFAOTPAddedType),
++	string(user.UserV1MFAOTPCheckFailedType),
++	string(user.UserV1MFAOTPCheckSucceededType),
++	string(user.UserV1MFAOTPRemovedType),
++	string(user.UserV1MFAOTPVerifiedType),
++	string(user.UserV1PasswordChangedType),
++	string(user.UserV1PasswordCheckFailedType),
++	string(user.UserV1PasswordCheckSucceededType),
++	string(user.UserV1PasswordCodeAddedType),
++	string(user.UserV1PasswordCodeSentType),
++	string(user.UserV1PhoneChangedType),
++	string(user.UserV1PhoneCodeAddedType),
++	string(user.UserV1PhoneCodeSentType),
++	string(user.UserV1PhoneRemovedType),
++	string(user.UserV1PhoneVerificationFailedType),
++	string(user.UserV1PhoneVerifiedType),
++	string(user.UserV1ProfileChangedType),
++	string(user.UserV1RegisteredType),
++	string(user.UserV1SignedOutType),
++}
+diff --git a/internal/sannp4/noop.go b/internal/sannp4/noop.go
+new file mode 100644
+index 0000000..8e6a13f
+--- /dev/null
++++ b/internal/sannp4/noop.go
+@@ -0,0 +1,18 @@
++package sannp4
++
++import (
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++// RejectContactNoop closes the command's early return without writing an event or consuming an order.
++// A repeated finalization must fail even when the requested contact is already present.
++func RejectContactNoop(org string) error {
++	policy, configured, err := LoadPolicy()
++	if !configured {
++		return nil
++	}
++	if err != nil || policy.Org == org {
++		return zerrors.ThrowPreconditionFailed(nil, "SANN-P4-NOOP", "Errors.NoChangesFound")
++	}
++	return nil
++}
+diff --git a/internal/sannp4/policy.go b/internal/sannp4/policy.go
+new file mode 100644
+index 0000000..f47ac38
+--- /dev/null
++++ b/internal/sannp4/policy.go
+@@ -0,0 +1,62 @@
++package sannp4
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++)
++
++// Policy is the operator-owned P4 policy. The IDs are service identities, not tokens.
++type Policy struct {
++	Org       string `json:"org"`
++	Journal   string `json:"journal"`
++	Finalizer string `json:"finalizer"`
++	Kart      string `json:"kart"`
++	Live      string `json:"live"`
++	Deletion  string `json:"deletion"`
++}
++
++// LoadPolicy reads SANN_P4_POLICY. configured is false when the variable is unset (upstream behaviour).
++// Only a literally empty object is the isolated bootstrap state. Anything else must be a complete
++// policy without unknown fields; null, arrays and misspelled keys never switch the guard off.
++func LoadPolicy() (p Policy, configured bool, err error) {
++	path := os.Getenv("SANN_P4_POLICY")
++	if path == "" {
++		return p, false, nil
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return p, true, fmt.Errorf("SANN_P4_POLICY: %w", err)
++	}
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &fields); err != nil {
++		return p, true, fmt.Errorf("SANN_P4_POLICY: %w", err)
++	}
++	if fields == nil {
++		return p, true, errors.New("SANN_P4_POLICY: not an object")
++	}
++	if len(fields) == 0 {
++		return p, true, nil
++	}
++	dec := json.NewDecoder(bytes.NewReader(raw))
++	dec.DisallowUnknownFields()
++	if err := dec.Decode(&p); err != nil {
++		return p, true, fmt.Errorf("SANN_P4_POLICY: %w", err)
++	}
++	if p.Org == "" || p.Journal == "" || p.Finalizer == "" || p.Kart == "" || p.Live == "" || p.Deletion == "" {
++		return p, true, errors.New("SANN_P4_POLICY: incomplete policy")
++	}
++	if p.Journal == p.Finalizer {
++		return p, true, errors.New("SANN_P4_POLICY: journal and finalizer must differ")
++	}
++	return p, true, nil
++}
++
++// CheckPolicy is the startup health check: a configured but broken policy stops the start
++// instead of surfacing later as denied writes.
++func CheckPolicy() error {
++	_, _, err := LoadPolicy()
++	return err
++}
+diff --git a/internal/sannp4/policy_test.go b/internal/sannp4/policy_test.go
+new file mode 100644
+index 0000000..b42a455
+--- /dev/null
++++ b/internal/sannp4/policy_test.go
+@@ -0,0 +1,52 @@
++package sannp4
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestCheckPolicy(t *testing.T) {
++	full := `{"org":"sann","journal":"journal","finalizer":"finalizer","kart":"kart","live":"live","deletion":"deletion"}`
++	for _, tc := range []struct {
++		name    string
++		content *string
++		ok      bool
++	}{
++		{"bootstrap", ptr(`{}`), true},
++		{"full", ptr(full), true},
++		{"missing file", nil, false},
++		{"invalid json", ptr(`{"org":`), false},
++		{"incomplete", ptr(`{"org":"sann","journal":"journal"}`), false},
++		{"same journal and finalizer", ptr(`{"org":"sann","journal":"j","finalizer":"j","kart":"kart","live":"live","deletion":"deletion"}`), false},
++		{"identities without org", ptr(`{"journal":"journal"}`), false},
++		{"null", ptr(`null`), false},
++		{"array", ptr(`[]`), false},
++		{"unknown fields only", ptr(`{"organisation":"sann"}`), false},
++		{"empty org field", ptr(`{"org":""}`), false},
++		{"full with unknown field", ptr(full[:len(full)-1] + `,"extra":"x"}`), false},
++		{"trailing data", ptr(`{} {}`), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "policy.json")
++			if tc.content != nil {
++				if err := os.WriteFile(path, []byte(*tc.content), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			t.Setenv("SANN_P4_POLICY", path)
++			if err := CheckPolicy(); (err == nil) != tc.ok {
++				t.Fatalf("CheckPolicy() = %v, want ok=%v", err, tc.ok)
++			}
++		})
++	}
++}
++
++func TestCheckPolicyUnsetKeepsUpstream(t *testing.T) {
++	t.Setenv("SANN_P4_POLICY", "")
++	if err := CheckPolicy(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func ptr(s string) *string { return &s }
+diff --git a/internal/sannp4/request.go b/internal/sannp4/request.go
+new file mode 100644
+index 0000000..7edd86a
+--- /dev/null
++++ b/internal/sannp4/request.go
+@@ -0,0 +1,23 @@
++// Package sannp4 carries server-derived operation identity to the transactional contact guard.
++package sannp4
++
++import (
++	"context"
++	"encoding/json"
++)
++
++type requestKey struct{}
++type Request struct {
++	Method string
++	Body   json.RawMessage
++}
++
++// WithRequest must only receive the authenticated server method and decoded request, never a header.
++func WithRequest(ctx context.Context, method string, body []byte) context.Context {
++	return context.WithValue(ctx, requestKey{}, Request{method, append(json.RawMessage(nil), body...)})
++}
++
++func FromContext(ctx context.Context) Request {
++	r, _ := ctx.Value(requestKey{}).(Request)
++	return r
++}

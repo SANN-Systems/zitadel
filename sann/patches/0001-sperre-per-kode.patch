@@ -1,0 +1,2102 @@
+diff --git a/internal/command/main_test.go b/internal/command/main_test.go
+index 813230b..ee0747b 100644
+--- a/internal/command/main_test.go
++++ b/internal/command/main_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/DATA-DOG/go-sqlmock"
+ 	"github.com/shopspring/decimal"
+ 	"github.com/zitadel/passwap"
+ 	"github.com/zitadel/passwap/verifier"
+@@ -14,6 +15,7 @@ import (
+ 	"golang.org/x/text/language"
+ 
+ 	"github.com/zitadel/zitadel/internal/crypto"
++	"github.com/zitadel/zitadel/internal/database"
+ 	"github.com/zitadel/zitadel/internal/domain"
+ 	"github.com/zitadel/zitadel/internal/eventstore"
+ 	"github.com/zitadel/zitadel/internal/eventstore/repository"
+@@ -33,6 +35,28 @@ func eventstoreExpect(t *testing.T, expects ...expect) *eventstore.Eventstore {
+ 	for _, e := range expects {
+ 		e(m)
+ 	}
++	// Legacy command tests keep their complete event expectations. The new
++	// transaction's SQL semantics are exercised against real Postgres separately.
++	m.MockQuerier.EXPECT().Client().DoAndReturn(func() *database.DB {
++		db, sqlMock, err := sqlmock.New()
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { db.Close() })
++		sqlMock.MatchExpectationsInOrder(false)
++		sqlMock.ExpectBegin()
++		sqlMock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"invalid"}).AddRow(false))
++		sqlMock.ExpectCommit()
++		sqlMock.ExpectRollback()
++		return &database.DB{DB: db}
++	}).AnyTimes()
++	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), sannReservationMatcher{}).DoAndReturn(func(_ context.Context, _ database.ContextQueryExecuter, cmds ...eventstore.Command) ([]eventstore.Event, error) {
++		events := make([]eventstore.Event, len(cmds))
++		for i, cmd := range cmds {
++			events[i] = eventFromEventPusher(cmd)
++		}
++		return events, nil
++	}).AnyTimes()
+ 	es := eventstore.NewEventstore(
+ 		&eventstore.Config{
+ 			Querier: m.MockQuerier,
+@@ -74,7 +98,7 @@ func eventPusherToEvents(eventsPushes ...eventstore.Command) []*repository.Event
+ 
+ func expectPush(commands ...eventstore.Command) expect {
+ 	return func(m *mock.MockRepository) {
+-		m.ExpectPush(commands, 0)
++		m.ExpectPush(sannExpectedReservations(commands), 0)
+ 	}
+ }
+ 
+@@ -86,7 +110,7 @@ func expectPushSlow(sleep time.Duration, commands ...eventstore.Command) expect
+ 
+ func expectPushFailed(err error, commands ...eventstore.Command) expect {
+ 	return func(m *mock.MockRepository) {
+-		m.ExpectPushFailed(err, commands)
++		m.ExpectPushFailed(err, sannExpectedReservations(commands))
+ 	}
+ }
+ 
+@@ -392,3 +416,34 @@ func mockPasswordHasher(x string) *crypto.Hasher {
+ 		Prefixes: []string{"$plain$"},
+ 	}
+ }
++
++type sannReservationMatcher struct{}
++
++func (sannReservationMatcher) String() string { return "a code comparison reservation" }
++func (sannReservationMatcher) Matches(value interface{}) bool {
++	cmd, ok := value.(eventstore.Command)
++	if !ok {
++		return false
++	}
++	for _, constraint := range cmd.UniqueConstraints() {
++		if constraint.UniqueType == "sann_code_attempt" {
++			return true
++		}
++	}
++	return false
++}
++func sannExpectedReservations(cmds []eventstore.Command) []eventstore.Command {
++	for i, cmd := range cmds {
++		kind := ""
++		switch cmd.Type() {
++		case user.HumanEmailVerificationFailedType:
++			kind = "email"
++		case user.HumanInitializedCheckFailedType:
++			kind = "init"
++		}
++		if kind != "" {
++			cmds[i] = sannConstraint(cmd, "sann_code_attempt", kind, 0, 1)
++		}
++	}
++	return cmds
++}
+diff --git a/internal/command/user_human_email.go b/internal/command/user_human_email.go
+index 92fe8b9..51926ba 100644
+--- a/internal/command/user_human_email.go
++++ b/internal/command/user_human_email.go
+@@ -3,8 +3,6 @@ package command
+ import (
+ 	"context"
+ 
+-	"github.com/zitadel/logging"
+-
+ 	"github.com/zitadel/zitadel/internal/crypto"
+ 	"github.com/zitadel/zitadel/internal/domain"
+ 	"github.com/zitadel/zitadel/internal/eventstore"
+@@ -81,11 +79,9 @@ func (c *Commands) VerifyHumanEmail(ctx context.Context, userID, code, resourceo
+ 	}
+ 
+ 	userAgg := UserAggregateFromWriteModel(&existingCode.WriteModel)
+-	err = crypto.VerifyCode(existingCode.CodeCreationDate, existingCode.CodeExpiry, existingCode.Code, code, emailCodeGenerator.Alg())
++	err = c.sannVerifyCode(ctx, sannEmailCode(existingCode), code, emailCodeGenerator.Alg())
+ 	if err != nil {
+-		_, err = c.eventstore.Push(ctx, user.NewHumanEmailVerificationFailedEvent(ctx, userAgg))
+-		logging.WithFields("userID", userAgg.ID).OnError(err).Error("NewHumanEmailVerificationFailedEvent push failed")
+-		return nil, zerrors.ThrowInvalidArgument(err, "COMMAND-Gdsgs", "Errors.User.Code.Invalid")
++		return nil, sannVerificationError(err, "COMMAND-Gdsgs")
+ 	}
+ 	commands := []eventstore.Command{
+ 		user.NewHumanEmailVerifiedEvent(ctx, userAgg),
+@@ -97,7 +93,7 @@ func (c *Commands) VerifyHumanEmail(ctx context.Context, userID, code, resourceo
+ 		}
+ 		commands = append(commands, passwordCommand)
+ 	}
+-	pushedEvents, err := c.eventstore.Push(ctx, commands...)
++	pushedEvents, err := c.sannPushSuccess(ctx, sannEmailCode(existingCode), commands...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -134,7 +130,7 @@ func (c *Commands) CreateHumanEmailVerificationCode(ctx context.Context, userID,
+ 	if authRequestID == "" {
+ 		authRequestID = existingEmail.AuthRequestID
+ 	}
+-	pushedEvents, err := c.eventstore.Push(ctx, user.NewHumanEmailCodeAddedEvent(ctx, userAgg, emailCode.Code, emailCode.Expiry, c.loginPaths.DefaultEmailCodeURLTemplate(ctx), false, authRequestID))
++	pushedEvents, err := c.sannPushCode(ctx, "email", sannV1PublicRequest(ctx), user.NewHumanEmailCodeAddedEvent(ctx, userAgg, emailCode.Code, emailCode.Expiry, c.loginPaths.DefaultEmailCodeURLTemplate(ctx), false, authRequestID))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/command/user_human_email_model.go b/internal/command/user_human_email_model.go
+index 6d896c3..25b7959 100644
+--- a/internal/command/user_human_email_model.go
++++ b/internal/command/user_human_email_model.go
+@@ -12,6 +12,7 @@ import (
+ 
+ type HumanEmailWriteModel struct {
+ 	eventstore.WriteModel
++	sannCodeState
+ 
+ 	Email           domain.EmailAddress
+ 	IsEmailVerified bool
+@@ -61,10 +62,15 @@ func (wm *HumanEmailWriteModel) Reduce() error {
+ 			wm.IsEmailVerified = false
+ 			wm.Code = nil
+ 		case *user.HumanEmailCodeAddedEvent:
++			wm.sannCodeState = sannCodeState{Generation: e.Sequence()}
+ 			wm.Code = e.Code
+ 			wm.CodeCreationDate = e.CreationDate()
+ 			wm.CodeExpiry = e.Expiry
+ 			wm.AuthRequestID = e.AuthRequestID
++		case *user.HumanEmailVerificationFailedEvent:
++			if e.SannGeneration != 0 && e.SannGeneration == wm.Generation {
++				wm.Attempts++
++			}
+ 		case *user.HumanEmailVerifiedEvent:
+ 			wm.IsEmailVerified = true
+ 			wm.Code = nil
+@@ -109,6 +115,8 @@ func (wm *HumanEmailWriteModel) Query() *eventstore.SearchQueryBuilder {
+ 			user.HumanEmailChangedType,
+ 			user.UserV1EmailCodeAddedType,
+ 			user.HumanEmailCodeAddedType,
++			user.HumanEmailVerificationFailedType,
++			user.UserV1EmailVerificationFailedType,
+ 			user.UserV1EmailVerifiedType,
+ 			user.HumanEmailVerifiedType,
+ 			user.UserRemovedType).
+diff --git a/internal/command/user_human_email_test.go b/internal/command/user_human_email_test.go
+index 545ce3e..00b843e 100644
+--- a/internal/command/user_human_email_test.go
++++ b/internal/command/user_human_email_test.go
+@@ -586,7 +586,7 @@ func TestCommandSide_VerifyHumanEmail(t *testing.T) {
+ 								true,
+ 							),
+ 						),
+-						eventFromEventPusher(
++						eventFromEventPusherWithCreationDateNow(
+ 							user.NewHumanEmailCodeAddedEvent(context.Background(),
+ 								&user.NewAggregate("user1", "org1").Aggregate,
+ 								&crypto.CryptoValue{
+diff --git a/internal/command/user_human_init.go b/internal/command/user_human_init.go
+index 83a2b74..766a6ed 100644
+--- a/internal/command/user_human_init.go
++++ b/internal/command/user_human_init.go
+@@ -3,8 +3,6 @@ package command
+ import (
+ 	"context"
+ 
+-	"github.com/zitadel/logging"
+-
+ 	"github.com/zitadel/zitadel/internal/crypto"
+ 	"github.com/zitadel/zitadel/internal/domain"
+ 	"github.com/zitadel/zitadel/internal/eventstore"
+@@ -42,7 +40,7 @@ func (c *Commands) ResendInitialMail(ctx context.Context, userID string, email d
+ 		authRequestID = existingCode.AuthRequestID
+ 	}
+ 	events = append(events, user.NewHumanInitialCodeAddedEvent(ctx, userAgg, initCode.Code, initCode.Expiry, authRequestID))
+-	pushedEvents, err := c.eventstore.Push(ctx, events...)
++	pushedEvents, err := c.sannPushCode(ctx, "init", sannV1PublicRequest(ctx), events...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -70,11 +68,9 @@ func (c *Commands) HumanVerifyInitCode(ctx context.Context, userID, resourceOwne
+ 	}
+ 
+ 	userAgg := UserAggregateFromWriteModel(&existingCode.WriteModel)
+-	err = crypto.VerifyCode(existingCode.CodeCreationDate, existingCode.CodeExpiry, existingCode.Code, code, initCodeGenerator.Alg())
+-	if err != nil {
+-		_, err = c.eventstore.Push(ctx, user.NewHumanInitializedCheckFailedEvent(ctx, userAgg))
+-		logging.WithFields("userID", userAgg.ID).OnError(err).Error("NewHumanInitializedCheckFailedEvent push failed")
+-		return zerrors.ThrowInvalidArgument(err, "COMMAND-11v6G", "Errors.User.Code.Invalid")
++	current := sannInitCode(existingCode)
++	if err = c.sannVerifyCode(ctx, current, code, initCodeGenerator.Alg()); err != nil {
++		return sannVerificationError(err, "COMMAND-11v6G")
+ 	}
+ 	commands := []eventstore.Command{
+ 		user.NewHumanInitializedCheckSucceededEvent(ctx, userAgg),
+@@ -89,7 +85,7 @@ func (c *Commands) HumanVerifyInitCode(ctx context.Context, userID, resourceOwne
+ 		}
+ 		commands = append(commands, passwordCommand)
+ 	}
+-	_, err = c.eventstore.Push(ctx, commands...)
++	_, err = c.sannPushSuccess(ctx, current, commands...)
+ 	return err
+ }
+ 
+diff --git a/internal/command/user_human_init_model.go b/internal/command/user_human_init_model.go
+index 5db1d47..760ba65 100644
+--- a/internal/command/user_human_init_model.go
++++ b/internal/command/user_human_init_model.go
+@@ -12,6 +12,7 @@ import (
+ 
+ type HumanInitCodeWriteModel struct {
+ 	eventstore.WriteModel
++	sannCodeState
+ 
+ 	Email           domain.EmailAddress
+ 	IsEmailVerified bool
+@@ -58,6 +59,7 @@ func (wm *HumanInitCodeWriteModel) Reduce() error {
+ 		case *user.HumanEmailVerifiedEvent:
+ 			wm.IsEmailVerified = true
+ 		case *user.HumanInitialCodeAddedEvent:
++			wm.sannCodeState = sannCodeState{Generation: e.Sequence()}
+ 			wm.Code = e.Code
+ 			wm.CodeCreationDate = e.CreationDate()
+ 			wm.CodeExpiry = e.Expiry
+@@ -66,6 +68,10 @@ func (wm *HumanInitCodeWriteModel) Reduce() error {
+ 		case *user.HumanInitializedCheckSucceededEvent:
+ 			wm.Code = nil
+ 			wm.UserState = domain.UserStateActive
++		case *user.HumanInitializedCheckFailedEvent:
++			if e.SannGeneration != 0 && e.SannGeneration == wm.Generation {
++				wm.Attempts++
++			}
+ 		case *user.UserRemovedEvent:
+ 			wm.Email = ""
+ 			wm.IsEmailVerified = false
+@@ -104,6 +110,7 @@ func (wm *HumanInitCodeWriteModel) Query() *eventstore.SearchQueryBuilder {
+ 			user.HumanEmailVerifiedType,
+ 			user.UserV1InitialCodeAddedType,
+ 			user.HumanInitialCodeAddedType,
++			user.HumanInitializedCheckFailedType, user.UserV1InitializedCheckFailedType,
+ 			user.UserV1InitializedCheckSucceededType,
+ 			user.HumanInitializedCheckSucceededType,
+ 			user.UserRemovedType).
+diff --git a/internal/command/user_human_init_test.go b/internal/command/user_human_init_test.go
+index 0a0b606..038cf1a 100644
+--- a/internal/command/user_human_init_test.go
++++ b/internal/command/user_human_init_test.go
+@@ -520,7 +520,7 @@ func TestCommandSide_VerifyInitCode(t *testing.T) {
+ 								true,
+ 							),
+ 						),
+-						eventFromEventPusher(
++						eventFromEventPusherWithCreationDateNow(
+ 							user.NewHumanInitialCodeAddedEvent(context.Background(),
+ 								&user.NewAggregate("user1", "org1").Aggregate,
+ 								&crypto.CryptoValue{
+diff --git a/internal/command/user_human_password.go b/internal/command/user_human_password.go
+index ebee5ef..03436f6 100644
+--- a/internal/command/user_human_password.go
++++ b/internal/command/user_human_password.go
+@@ -4,7 +4,6 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
+-	"time"
+ 
+ 	"github.com/zitadel/logging"
+ 	"github.com/zitadel/passwap"
+@@ -46,6 +45,7 @@ func (c *Commands) SetPassword(ctx context.Context, orgID, userID, password stri
+ 		"",
+ 		oneTime,
+ 		c.setPasswordWithPermission(wm.AggregateID, wm.ResourceOwner),
++		nil,
+ 	)
+ }
+ 
+@@ -63,6 +63,7 @@ func (c *Commands) SetPasswordWithVerifyCode(ctx context.Context, orgID, userID,
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	current := sannPasswordCode(wm)
+ 	return c.setPassword(
+ 		ctx,
+ 		wm,
+@@ -70,14 +71,8 @@ func (c *Commands) SetPasswordWithVerifyCode(ctx context.Context, orgID, userID,
+ 		"",
+ 		userAgentID,
+ 		changeRequired,
+-		c.setPasswordWithVerifyCode(
+-			wm.CodeCreationDate,
+-			wm.CodeExpiry,
+-			wm.Code,
+-			wm.GeneratorID,
+-			wm.VerificationID,
+-			code,
+-		),
++		c.setPasswordWithVerifyCode(current, code),
++		&current,
+ 	)
+ }
+ 
+@@ -104,6 +99,7 @@ func (c *Commands) ChangePassword(ctx context.Context, orgID, userID, oldPasswor
+ 		userAgentID,
+ 		changeRequired,
+ 		c.checkCurrentPassword(newPassword, "", oldPassword, wm, c.tarpit),
++		nil,
+ 	)
+ }
+ 
+@@ -117,26 +113,9 @@ func (c *Commands) setPasswordWithPermission(userID, orgID string) setPasswordVe
+ }
+ 
+ // setPasswordWithVerifyCode returns a password code check as [setPasswordVerification] implementation
+-func (c *Commands) setPasswordWithVerifyCode(
+-	passwordCodeCreationDate time.Time,
+-	passwordCodeExpiry time.Duration,
+-	passwordCode *crypto.CryptoValue,
+-	passwordCodeProviderID string,
+-	passwordCodeVerificationID string,
+-	code string,
+-) setPasswordVerification {
++func (c *Commands) setPasswordWithVerifyCode(current sannCode, code string) setPasswordVerification {
+ 	return func(ctx context.Context) (_ string, err error) {
+-		return "", verifyCode(
+-			ctx,
+-			passwordCodeCreationDate,
+-			passwordCodeExpiry,
+-			passwordCode,
+-			passwordCodeProviderID,
+-			passwordCodeVerificationID,
+-			code,
+-			c.userEncryption,
+-			c.phoneCodeVerifier, // password code can only be custom generated by SMS
+-		)
++		return "", c.sannVerifyCode(ctx, current, code, c.userEncryption)
+ 	}
+ }
+ 
+@@ -193,13 +172,22 @@ func (c *Commands) setPassword(
+ 	password, encodedPassword, userAgentID string,
+ 	changeRequired bool,
+ 	verificationCheck setPasswordVerification,
++	currentCode *sannCode,
+ ) (*domain.ObjectDetails, error) {
+ 	agg := user.NewAggregate(wm.AggregateID, wm.ResourceOwner)
+ 	command, err := c.setPasswordCommand(ctx, &agg.Aggregate, wm.UserState, password, encodedPassword, userAgentID, changeRequired, verificationCheck)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	err = c.pushAppendAndReduce(ctx, wm, command)
++	if currentCode != nil {
++		var events []eventstore.Event
++		events, err = c.sannPushSuccess(ctx, *currentCode, command)
++		if err == nil {
++			err = AppendAndReduce(wm, events...)
++		}
++	} else {
++		err = c.pushAppendAndReduce(ctx, wm, command)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -309,7 +297,7 @@ func (c *Commands) RequestSetPassword(ctx context.Context, userID, resourceOwner
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	pushedEvents, err := c.eventstore.Push(ctx, user.NewHumanPasswordCodeAddedEvent(ctx, userAgg, passwordCode.CryptedCode(), passwordCode.CodeExpiry(), notifyType, authRequestID, generatorID))
++	pushedEvents, err := c.sannPushCode(ctx, "password", sannV1PublicRequest(ctx), user.NewHumanPasswordCodeAddedEvent(ctx, userAgg, passwordCode.CryptedCode(), passwordCode.CodeExpiry(), notifyType, authRequestID, generatorID))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/command/user_human_password_model.go b/internal/command/user_human_password_model.go
+index 75da5a9..b71ccd8 100644
+--- a/internal/command/user_human_password_model.go
++++ b/internal/command/user_human_password_model.go
+@@ -12,6 +12,7 @@ import (
+ 
+ type HumanPasswordWriteModel struct {
+ 	eventstore.WriteModel
++	sannCodeState
+ 
+ 	EncodedHash          string
+ 	SecretChangeRequired bool
+@@ -133,11 +134,15 @@ func (wm *HumanPasswordWriteModel) Reduce() error {
+ 		case *user.HumanInitializedCheckSucceededEvent:
+ 			wm.UserState = domain.UserStateActive
+ 		case *user.HumanPasswordChangedEvent:
++			wm.GeneratorID = ""
++			wm.VerificationID = ""
+ 			wm.EncodedHash = crypto.SecretOrEncodedHash(e.Secret, e.EncodedHash)
+ 			wm.SecretChangeRequired = e.ChangeRequired
+ 			wm.Code = nil
+ 			wm.PasswordCheckFailedCount = 0
+ 		case *user.HumanPasswordCodeAddedEvent:
++			wm.sannCodeState = sannCodeState{Generation: e.Sequence()}
++			wm.VerificationID = ""
+ 			wm.Code = e.Code
+ 			wm.CodeCreationDate = e.CreationDate()
+ 			wm.CodeExpiry = e.Expiry
+@@ -160,6 +165,10 @@ func (wm *HumanPasswordWriteModel) Reduce() error {
+ 			if wm.UserState != domain.UserStateDeleted {
+ 				wm.UserState = domain.UserStateActive
+ 			}
++		case *user.HumanPasswordCodeCheckFailedEvent:
++			if e.SannGeneration != 0 && e.SannGeneration == wm.Generation {
++				wm.Attempts++
++			}
+ 		case *user.UserRemovedEvent:
+ 			wm.EncodedHash = ""
+ 			wm.SecretChangeRequired = false
+@@ -187,6 +196,10 @@ var humanPasswordStateEventTypes = []eventstore.EventType{
+ 	user.HumanInitializedCheckSucceededType,
+ 	user.HumanPasswordChangedType,
+ 	user.HumanPasswordCodeAddedType,
++	// Sann: forsøkene per kode hører til kodens generasjon, ikke til passordsjekkene.
++	// De må derfor lastes uten grensen checksAfterSequence, ellers nullstiller en vellykket
++	// passordsjekk telleren for en kode som fortsatt gjelder.
++	user.HumanPasswordCodeCheckFailedType,
+ 	user.HumanPasswordCodeSentType,
+ 	user.HumanEmailVerifiedType,
+ 	user.HumanPasswordHashUpdatedType,
+diff --git a/internal/command/user_sann_code.go b/internal/command/user_sann_code.go
+new file mode 100644
+index 0000000..f564cab
+--- /dev/null
++++ b/internal/command/user_sann_code.go
+@@ -0,0 +1,181 @@
++package command
++
++import (
++	"context"
++	"database/sql"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/jackc/pgx/v5/pgconn"
++
++	"github.com/zitadel/zitadel/internal/crypto"
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/repository/user"
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++const sannCodeAttempts = 5
++
++type sannCodeState struct {
++	Generation uint64
++	Attempts   uint64
++}
++
++type sannCode struct {
++	state                  sannCodeState
++	aggregate              *eventstore.Aggregate
++	kind                   string
++	created                time.Time
++	expiry                 time.Duration
++	encrypted              *crypto.CryptoValue
++	provider, verification string
++}
++
++func sannEmailCode(wm *HumanEmailWriteModel) sannCode {
++	return sannCode{state: wm.sannCodeState, aggregate: UserAggregateFromWriteModel(&wm.WriteModel), kind: "email", created: wm.CodeCreationDate, expiry: wm.CodeExpiry, encrypted: wm.Code}
++}
++
++func sannCodeExhausted() error {
++	return zerrors.ThrowPreconditionFailed(nil, "COMMAND-SannKodeBrukt", "Errors.User.Code.Exhausted")
++}
++
++// Constraints are transaction metadata, never event payload. Their keys remain
++// reserved after a replacement or successful use, including for delayed callers.
++type sannConstrainedCommand struct {
++	eventstore.Command
++	constraint *eventstore.UniqueConstraint
++}
++
++func (c sannConstrainedCommand) UniqueConstraints() []*eventstore.UniqueConstraint {
++	return append(c.Command.UniqueConstraints(), c.constraint)
++}
++func sannConstraint(cmd eventstore.Command, typ, kind string, g, k uint64) eventstore.Command {
++	key := fmt.Sprintf("%s/%s/%d/%d", hex.EncodeToString([]byte(cmd.Aggregate().ID)), kind, g, k)
++	return sannConstrainedCommand{Command: cmd, constraint: eventstore.NewAddEventUniqueConstraint(typ, key, "Errors.User.Code.Invalid")}
++}
++func sannReservation(ctx context.Context, code sannCode) eventstore.Command {
++	var cmd eventstore.Command
++	switch code.kind {
++	case "init":
++		e := user.NewHumanInitializedCheckFailedEvent(ctx, code.aggregate)
++		e.SannGeneration = code.state.Generation
++		cmd = e
++	case "password":
++		cmd = user.NewHumanPasswordCodeCheckFailedEvent(ctx, code.aggregate, code.state.Generation)
++	default:
++		e := user.NewHumanEmailVerificationFailedEvent(ctx, code.aggregate)
++		e.SannGeneration = code.state.Generation
++		cmd = e
++	}
++	return sannConstraint(cmd, "sann_code_attempt", code.kind, code.state.Generation, code.state.Attempts+1)
++}
++
++func (c *Commands) sannVerifyCode(ctx context.Context, current sannCode, code string, alg crypto.EncryptionAlgorithm) error {
++	if current.provider == "" {
++		if current.encrypted == nil {
++			return zerrors.ThrowPreconditionFailed(nil, "COMMAND-2M9fs", "Errors.User.Code.NotFound")
++		}
++		if crypto.IsCodeExpired(current.created, current.expiry) {
++			return zerrors.ThrowPreconditionFailed(nil, "CODE-QvUQ4P", "Errors.User.Code.Expired")
++		}
++	}
++	if current.state.Attempts >= sannCodeAttempts {
++		return sannCodeExhausted()
++	}
++	if _, err := c.eventstore.Push(ctx, sannReservation(ctx, current)); err != nil {
++		if zerrors.IsErrorAlreadyExists(err) {
++			return zerrors.ThrowInvalidArgument(nil, "COMMAND-SannKodeKonflikt", "Errors.User.Code.Invalid")
++		}
++		return err
++	}
++	// Recheck expiry after reserving. Provider codes retain the provider's lifetime
++	// and nil-local-code contract; verifyCode delegates both checks to the provider.
++	if current.provider == "" && crypto.IsCodeExpired(current.created, current.expiry) {
++		return zerrors.ThrowPreconditionFailed(nil, "CODE-QvUQ4P", "Errors.User.Code.Expired")
++	}
++	return verifyCode(ctx, current.created, current.expiry, current.encrypted, current.provider, current.verification, code, alg, c.phoneCodeVerifier)
++}
++
++func sannInvalidatingEvents(kind string) []eventstore.EventType {
++	types := []eventstore.EventType{user.UserLockedType, user.UserDeactivatedType, user.UserRemovedType}
++	switch kind {
++	case "init":
++		types = append(types, user.HumanInitialCodeAddedType, user.UserV1InitialCodeAddedType, user.HumanInitializedCheckSucceededType, user.UserV1InitializedCheckSucceededType, user.HumanEmailChangedType, user.UserV1EmailChangedType)
++	case "password":
++		types = append(types, user.HumanPasswordCodeAddedType, user.UserV1PasswordCodeAddedType, user.HumanPasswordChangedType, user.UserV1PasswordChangedType, user.HumanEmailChangedType, user.UserV1EmailChangedType, user.HumanPhoneChangedType, user.UserV1PhoneChangedType, user.HumanPhoneRemovedType, user.UserV1PhoneRemovedType)
++	case "email":
++		types = append(types, user.HumanEmailCodeAddedType, user.UserV1EmailCodeAddedType, user.HumanEmailVerifiedType, user.UserV1EmailVerifiedType, user.HumanEmailChangedType, user.UserV1EmailChangedType)
++	}
++	return types
++}
++
++// The exclusive interval ends at the FIRST event in our push, so a combined
++// UpdateHumanUser may change email/phone and password in the same transaction.
++// Competing transactions cannot slip into this interval: they collide on the
++// aggregate's events2_pkey, and the losing transaction retries from a new snapshot.
++func (c *Commands) sannPushSuccess(ctx context.Context, code sannCode, cmds ...eventstore.Command) ([]eventstore.Event, error) {
++	for attempt := 0; attempt < 3; attempt++ {
++		events, err := c.sannPushSuccessOnce(ctx, code, cmds...)
++		if err == nil {
++			return events, nil
++		}
++		var pgErr *pgconn.PgError
++		if !errors.As(err, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != "events2_pkey" {
++			return nil, err
++		}
++		// The reservation and comparison belong to this invocation, not this retry.
++	}
++	return nil, sannCodeExhausted()
++}
++func (c *Commands) sannPushSuccessOnce(ctx context.Context, code sannCode, cmds ...eventstore.Command) (_ []eventstore.Event, err error) {
++	tx, err := c.eventstore.Client().BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
++	if err != nil {
++		return nil, err
++	}
++	defer func() { err = database.CloseTransaction(tx, err) }()
++	events, err := c.eventstore.PushWithClient(ctx, tx, cmds...)
++	if err != nil {
++		return nil, err
++	}
++	first := ^uint64(0)
++	for _, e := range events {
++		aggregate := e.Aggregate()
++		if aggregate.ID == code.aggregate.ID && aggregate.Type == code.aggregate.Type && aggregate.InstanceID == code.aggregate.InstanceID && e.Sequence() < first {
++			first = e.Sequence()
++		}
++	}
++	if first == ^uint64(0) {
++		return nil, zerrors.ThrowInternal(nil, "COMMAND-SannIngenSuksess", "Errors.Internal")
++	}
++	var invalid bool
++	err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_type=$2 AND aggregate_id=$3 AND sequence>$4 AND sequence<$5 AND event_type=ANY($6))`, code.aggregate.InstanceID, code.aggregate.Type, code.aggregate.ID, code.state.Generation, first, database.TextArray[eventstore.EventType](sannInvalidatingEvents(code.kind))).Scan(&invalid)
++	if err != nil {
++		return nil, err
++	}
++	if invalid {
++		return nil, sannCodeExhausted()
++	}
++	return events, nil
++}
++
++func sannInitCode(wm *HumanInitCodeWriteModel) sannCode {
++	return sannCode{state: wm.sannCodeState, aggregate: UserAggregateFromWriteModel(&wm.WriteModel), kind: "init", created: wm.CodeCreationDate, expiry: wm.CodeExpiry, encrypted: wm.Code}
++}
++func sannPasswordCode(wm *HumanPasswordWriteModel) sannCode {
++	return sannCode{state: wm.sannCodeState, aggregate: UserAggregateFromWriteModel(&wm.WriteModel), kind: "password", created: wm.CodeCreationDate, expiry: wm.CodeExpiry, encrypted: wm.Code, provider: wm.GeneratorID, verification: wm.VerificationID}
++}
++func sannV2PasswordCode(wm *UserV2WriteModel) sannCode {
++	return sannCode{state: wm.PasswordCodeState, aggregate: UserAggregateFromWriteModel(&wm.WriteModel), kind: "password", created: wm.PasswordCodeCreationDate, expiry: wm.PasswordCodeExpiry, encrypted: wm.PasswordCode, provider: wm.PasswordCodeGeneratorID, verification: wm.PasswordCodeVerificationID}
++}
++
++// Preserve each existing endpoint's invalid-code error contract. The newly
++// exhausted-code error must retain its own ID for login v1/v2 translations.
++func sannVerificationError(err error, id string) error {
++	if err == nil || errors.Is(err, sannCodeExhausted()) {
++		return err
++	}
++	return zerrors.ThrowInvalidArgument(err, id, "Errors.User.Code.Invalid")
++}
+diff --git a/internal/command/user_sann_code_issuance.go b/internal/command/user_sann_code_issuance.go
+new file mode 100644
+index 0000000..7593918
+--- /dev/null
++++ b/internal/command/user_sann_code_issuance.go
+@@ -0,0 +1,153 @@
++package command
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"slices"
++	"time"
++
++	"github.com/jackc/pgx/v5/pgconn"
++
++	"github.com/zitadel/zitadel/internal/api/authz"
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/domain"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/repository/user"
++	"github.com/zitadel/zitadel/internal/zerrors"
++)
++
++func sannV1PublicRequest(ctx context.Context) bool { return authz.GetCtxData(ctx).UserID == "LOGIN" }
++
++// Normal access tokens do not carry IAM role names in CtxData. Read the actual
++// instance membership, rather than treating administrators with the same API
++// permission as unauthenticated login clients.
++func (c *Commands) sannLoginClient(ctx context.Context) (bool, error) {
++	data := authz.GetCtxData(ctx)
++	if data.UserID == "" {
++		return false, nil
++	}
++	for _, m := range data.SystemMemberships {
++		if m.MemberType == authz.MemberTypeIAM && m.InstanceID == authz.GetInstance(ctx).InstanceID() && slices.Contains(m.Roles, domain.RoleIAMLoginClient) {
++			return true, nil
++		}
++	}
++	wm, err := c.instanceMemberWriteModelByID(ctx, authz.GetInstance(ctx).InstanceID(), data.UserID)
++	if err != nil {
++		return false, err
++	}
++	return wm.State == domain.MemberStateActive && slices.Contains(wm.Roles, domain.RoleIAMLoginClient), nil
++}
++func sannCodeTooMany() error {
++	return zerrors.ThrowPreconditionFailed(nil, "COMMAND-SannForMangeKoder", "Errors.User.Code.TooMany")
++}
++
++type sannIssuedCodeWriteModel struct {
++	eventstore.WriteModel
++	kind  string
++	hour  int64
++	count uint64
++}
++
++func (w *sannIssuedCodeWriteModel) Query() *eventstore.SearchQueryBuilder {
++	types := []eventstore.EventType{user.HumanEmailCodeAddedType, user.UserV1EmailCodeAddedType}
++	switch w.kind {
++	case "init":
++		types = []eventstore.EventType{user.HumanInitialCodeAddedType, user.UserV1InitialCodeAddedType}
++	case "password":
++		types = []eventstore.EventType{user.HumanPasswordCodeAddedType, user.UserV1PasswordCodeAddedType}
++	}
++	return eventstore.NewSearchQueryBuilder(eventstore.ColumnsEvent).AddQuery().AggregateTypes(user.AggregateType).AggregateIDs(w.AggregateID).EventTypes(types...).Builder()
++}
++func (w *sannIssuedCodeWriteModel) Reduce() error {
++	for _, event := range w.Events {
++		var hour int64
++		switch e := event.(type) {
++		case *user.HumanEmailCodeAddedEvent:
++			hour = e.SannPublicHour
++		case *user.HumanInitialCodeAddedEvent:
++			hour = e.SannPublicHour
++		case *user.HumanPasswordCodeAddedEvent:
++			hour = e.SannPublicHour
++		}
++		if hour == w.hour {
++			w.count++
++		}
++	}
++	return w.WriteModel.Reduce()
++}
++
++// Issuance and its slot commit together. A lost slot gets one fresh read and
++// retry. Administrative creation never sets SannPublicHour and never takes a slot.
++func (c *Commands) sannPushCode(ctx context.Context, kind string, public bool, cmds ...eventstore.Command) ([]eventstore.Event, error) {
++	if !public {
++		return c.eventstore.Push(ctx, cmds...)
++	}
++	cmds = slices.Clone(cmds)
++	index := -1
++	var setHour func(int64)
++	for i, cmd := range cmds {
++		switch e := cmd.(type) {
++		case *user.HumanEmailCodeAddedEvent:
++			index = i
++			setHour = func(h int64) { e.SannPublicHour = h }
++		case *user.HumanInitialCodeAddedEvent:
++			index = i
++			setHour = func(h int64) { e.SannPublicHour = h }
++		case *user.HumanPasswordCodeAddedEvent:
++			index = i
++			setHour = func(h int64) { e.SannPublicHour = h }
++		}
++	}
++	if index < 0 {
++		return nil, zerrors.ThrowInternal(nil, "COMMAND-SannIngenKode", "Errors.Internal")
++	}
++	original := cmds[index]
++	for attempt := 0; attempt < 2; attempt++ {
++		hour := time.Now().UTC().Truncate(time.Hour).Unix()
++		wm := &sannIssuedCodeWriteModel{WriteModel: eventstore.WriteModel{AggregateID: original.Aggregate().ID}, kind: kind, hour: hour}
++		if err := c.eventstore.FilterToQueryReducer(ctx, wm); err != nil {
++			return nil, err
++		}
++		if wm.count >= 10 {
++			return nil, sannCodeTooMany()
++		}
++		setHour(hour)
++		cmds[index] = sannConstraint(original, "sann_code_issued", kind, uint64(hour), wm.count+1)
++		events, err := c.sannPushIssuedCode(ctx, hour, cmds...)
++		if err == nil {
++			return events, nil
++		}
++		var pgErr *pgconn.PgError
++		collision := errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "events2_pkey"
++		if !zerrors.IsErrorAlreadyExists(err) && !errors.Is(err, sannHourChanged) && !collision {
++			return nil, err
++		}
++	}
++	return nil, sannCodeTooMany()
++}
++
++var sannHourChanged = errors.New("code issuance crossed UTC hour")
++
++// Nodes can straddle a clock hour between the read and the write. Roll back
++// both the code and its slot if the database timestamp belongs to another hour.
++func (c *Commands) sannPushIssuedCode(ctx context.Context, hour int64, cmds ...eventstore.Command) (_ []eventstore.Event, err error) {
++	tx, err := c.eventstore.Client().BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
++	if err != nil {
++		return nil, err
++	}
++	defer func() { err = database.CloseTransaction(tx, err) }()
++	events, err := c.eventstore.PushWithClient(ctx, tx, cmds...)
++	if err != nil {
++		return nil, err
++	}
++	for _, event := range events {
++		switch event.Type() {
++		case user.HumanEmailCodeAddedType, user.HumanInitialCodeAddedType, user.HumanPasswordCodeAddedType:
++			if event.CreatedAt().UTC().Truncate(time.Hour).Unix() != hour {
++				return nil, sannHourChanged
++			}
++		}
++	}
++	return events, nil
++}
+diff --git a/internal/command/user_sann_code_postgres_test.go b/internal/command/user_sann_code_postgres_test.go
+new file mode 100644
+index 0000000..53f0b3b
+--- /dev/null
++++ b/internal/command/user_sann_code_postgres_test.go
+@@ -0,0 +1,815 @@
++package command
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"net/url"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++	"github.com/jackc/pgx/v5/pgxpool"
++	"github.com/jackc/pgx/v5/stdlib"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/mock/gomock"
++	"golang.org/x/text/language"
++
++	"github.com/zitadel/zitadel/internal/api/authz"
++	"github.com/zitadel/zitadel/internal/crypto"
++	"github.com/zitadel/zitadel/internal/database"
++	"github.com/zitadel/zitadel/internal/database/postgres"
++	"github.com/zitadel/zitadel/internal/domain"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	esql "github.com/zitadel/zitadel/internal/eventstore/repository/sql"
++	v3 "github.com/zitadel/zitadel/internal/eventstore/v3"
++	"github.com/zitadel/zitadel/internal/notification/senders"
++	notifmock "github.com/zitadel/zitadel/internal/notification/senders/mock"
++	"github.com/zitadel/zitadel/internal/repository/instance"
++	"github.com/zitadel/zitadel/internal/repository/org"
++	"github.com/zitadel/zitadel/internal/repository/user"
++)
++
++type sannBeforeDecrypt struct {
++	crypto.EncryptionAlgorithm
++	before func()
++}
++
++func (a sannBeforeDecrypt) DecryptString(value []byte, key string) (string, error) {
++	a.before()
++	return a.EncryptionAlgorithm.DecryptString(value, key)
++}
++
++type sannFixture struct {
++	ctx context.Context
++	c   *Commands
++	db  *database.DB
++	agg *eventstore.Aggregate
++	gen crypto.Generator
++}
++
++func sannTestEventstore(pusher eventstore.Pusher, querier eventstore.Querier) *eventstore.Eventstore {
++	return eventstore.NewEventstore(&eventstore.Config{Pusher: pusher, Querier: querier, MaxRetries: 3})
++}
++
++// The fixture accepts only an explicitly named, local, disposable test database.
++// No running Zitadel, notification provider or real recipient is involved.
++func newSannFixture(t *testing.T) *sannFixture {
++	t.Helper()
++	dsn := os.Getenv("SANN_CODE_TEST_DATABASE_URL")
++	if dsn == "" {
++		t.Skip("requires the isolated Postgres fixture")
++	}
++	u, err := url.Parse(dsn)
++	require.NoError(t, err, "invalid test database URL")
++	require.Contains(t, []string{"127.0.0.1", "sann-code-postgres"}, u.Hostname(), "test database must be local")
++	require.Equal(t, "/sann_code_test", u.Path, "test database must be disposable")
++	bootstrap, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	require.NoError(t, bootstrap.Ping())
++	_, err = bootstrap.Exec(`CREATE SCHEMA IF NOT EXISTS eventstore`)
++	require.NoError(t, err)
++	for _, path := range []string{"initialise/sql/08_events_table.sql", "initialise/sql/10_unique_constraints_table.sql", "setup/70.sql", "setup/81.sql", "setup/28.sql"} {
++		ddl, e := os.ReadFile(filepath.Join("../../cmd", path))
++		require.NoError(t, e)
++		_, e = bootstrap.Exec(strings.ReplaceAll(strings.ReplaceAll(string(ddl), "%s", "INTEGER"), "CREATE TABLE eventstore.fields", "CREATE TABLE IF NOT EXISTS eventstore.fields"))
++		require.NoError(t, e, "test schema setup failed")
++	}
++	require.NoError(t, bootstrap.Close())
++	config, err := pgxpool.ParseConfig(dsn)
++	require.NoError(t, err)
++	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error { return v3.RegisterEventstoreTypes(ctx, conn) }
++	pool, err := pgxpool.NewWithConfig(context.Background(), config)
++	require.NoError(t, err)
++	db := &database.DB{DB: stdlib.OpenDBFromPool(pool), Database: &postgres.Config{Database: "sann_code_test"}}
++	t.Cleanup(func() { db.Close(); pool.Close() })
++	es := sannTestEventstore(v3.NewEventstore(db), esql.NewPostgres(db))
++	instanceID := "sann-code-test/" + t.Name()
++	for _, table := range []string{"events2", "unique_constraints", "fields"} {
++		_, err = db.DB.Exec("DELETE FROM eventstore."+table+" WHERE instance_id=$1", instanceID)
++		require.NoError(t, err)
++	}
++	ctx := authz.WithInstanceID(context.Background(), instanceID)
++	agg := &user.NewAggregate(t.Name(), "sann-org").Aggregate
++	agg.InstanceID = instanceID
++	// Each test gets its own aggregate; retries and history remain real SQL writes.
++	_, err = es.Push(ctx, user.NewHumanAddedEvent(ctx, agg, t.Name(), "Test", "User", "", "", language.English, domain.GenderUnspecified, "test@example.invalid", false))
++	require.NoError(t, err)
++	return &sannFixture{ctx: ctx, db: db, agg: agg, gen: GetMockSecretGenerator(t), c: &Commands{eventstore: es}}
++}
++
++func (f *sannFixture) email(t *testing.T) uint64 {
++	t.Helper()
++	events, err := f.c.eventstore.Push(f.ctx, user.NewHumanEmailCodeAddedEvent(f.ctx, f.agg, &crypto.CryptoValue{CryptoType: crypto.TypeEncryption, Algorithm: "enc", KeyID: "id", Crypted: []byte("a")}, time.Hour, "", true, ""))
++	require.NoError(t, err)
++	return events[0].Sequence()
++}
++
++func TestSannReservationBeforeComparisonPostgres(t *testing.T) {
++	f := newSannFixture(t)
++	g := f.email(t)
++	compared := false
++	alg := sannBeforeDecrypt{EncryptionAlgorithm: f.gen.Alg(), before: func() {
++		compared = true
++		var count int
++		err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.unique_constraints WHERE instance_id=$1 AND unique_type='sann_code_attempt'`, f.agg.InstanceID).Scan(&count)
++		require.NoError(t, err)
++		require.Equal(t, 1, count, "comparison must have a committed reservation")
++	}}
++	gen := crypto.NewEncryptionGenerator(crypto.GeneratorConfig{Expiry: time.Hour}, alg)
++	_, err := f.c.VerifyHumanEmail(f.ctx, f.agg.ID, "wrong", f.agg.ResourceOwner, "", "", gen)
++	require.Error(t, err)
++	require.True(t, compared, "a live code must reach comparison after reservation")
++	var generation uint64
++	err = f.db.DB.QueryRow(`SELECT (payload->>'sannGeneration')::bigint FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_id=$2 AND event_type=$3 ORDER BY sequence DESC LIMIT 1`, f.agg.InstanceID, f.agg.ID, user.HumanEmailVerificationFailedType).Scan(&generation)
++	require.NoError(t, err)
++	require.Equal(t, g, generation, "reservation must identify the issuing event")
++}
++
++type sannPusher struct {
++	eventstore.Pusher
++	before func(context.Context, database.ContextQueryExecuter, []eventstore.Command)
++}
++
++func (p sannPusher) Push(ctx context.Context, client database.ContextQueryExecuter, cmds ...eventstore.Command) ([]eventstore.Event, error) {
++	if p.before != nil {
++		p.before(ctx, client, cmds)
++	}
++	return p.Pusher.Push(ctx, client, cmds...)
++}
++func (f *sannFixture) intercept(before func(context.Context, database.ContextQueryExecuter, []eventstore.Command)) {
++	f.c.eventstore = sannTestEventstore(sannPusher{Pusher: v3.NewEventstore(f.db), before: before}, esql.NewPostgres(f.db))
++}
++
++// No sequence collision: the invalidation commits after any preflight check,
++// immediately before the success push. A check before Push cannot pass this test.
++func TestSannT10InvalidationBeforePushPostgres(t *testing.T) {
++	for _, v2 := range []bool{false, true} {
++		t.Run(map[bool]string{false: "v1", true: "v2"}[v2], func(t *testing.T) {
++			f := newSannFixture(t)
++			f.email(t)
++			injected := false
++			f.intercept(func(ctx context.Context, _ database.ContextQueryExecuter, cmds []eventstore.Command) {
++				if injected || cmds[0].Type() != user.HumanEmailVerifiedType {
++					return
++				}
++				injected = true
++				_, err := v3.NewEventstore(f.db).Push(ctx, nil, user.NewHumanEmailChangedEvent(ctx, f.agg, "new@example.invalid"))
++				require.NoError(t, err)
++			})
++			var err error
++			if v2 {
++				_, err = f.c.verifyUserEmailWithGenerator(f.ctx, f.agg.ID, "a", f.gen)
++			} else {
++				_, err = f.c.VerifyHumanEmail(f.ctx, f.agg.ID, "a", f.agg.ResourceOwner, "", "", f.gen)
++			}
++			require.ErrorContains(t, err, "COMMAND-SannKodeBrukt")
++			require.True(t, injected, "must reach success push after comparison")
++			model, err := f.c.emailWriteModel(f.ctx, f.agg.ID, f.agg.ResourceOwner)
++			require.NoError(t, err)
++			require.Equal(t, domain.EmailAddress("new@example.invalid"), model.Email)
++			require.False(t, model.IsEmailVerified, "rollback must preserve unverified replacement address")
++		})
++	}
++}
++
++type sannLoginPaths struct{}
++
++func (sannLoginPaths) DefaultEmailCodeURLTemplate(context.Context) string {
++	return "https://example.invalid/email"
++}
++func (sannLoginPaths) DefaultPasswordSetURLTemplate(context.Context) string {
++	return "https://example.invalid/password"
++}
++func (sannLoginPaths) DefaultPasskeySetURLTemplate(context.Context) string {
++	return "https://example.invalid/passkey"
++}
++func (sannLoginPaths) DefaultDomainClaimedURLTemplate(context.Context) string {
++	return "https://example.invalid/domain"
++}
++func (f *sannFixture) passwords(t *testing.T) {
++	t.Helper()
++	f.c.userEncryption = f.gen.Alg()
++	f.c.userPasswordHasher = mockPasswordHasher("x")
++	f.c.checkPermission = func(context.Context, string, string, string) error { return nil }
++	f.c.tarpit = func(context.Context, uint64) {}
++	f.c.loginPaths = sannLoginPaths{}
++	f.c.newEncryptedCode = mockEncryptedCode("a", time.Hour)
++	oa := &org.NewAggregate(f.agg.ResourceOwner).Aggregate
++	oa.InstanceID = f.agg.InstanceID
++	_, err := f.c.eventstore.Push(f.ctx, org.NewPasswordComplexityPolicyAddedEvent(f.ctx, oa, 1, false, false, false, false), org.NewLockoutPolicyAddedEvent(f.ctx, oa, 0, 0, false), user.NewHumanPasswordChangedEvent(f.ctx, f.agg, "$plain$x$old-password", false, ""))
++	require.NoError(t, err)
++}
++func (f *sannFixture) issue(t *testing.T, kind string) uint64 {
++	t.Helper()
++	value := &crypto.CryptoValue{CryptoType: crypto.TypeEncryption, Algorithm: "enc", KeyID: "id", Crypted: []byte("a")}
++	var cmd eventstore.Command
++	switch kind {
++	case "init":
++		cmd = user.NewHumanInitialCodeAddedEvent(f.ctx, f.agg, value, time.Hour, "")
++	case "password":
++		cmd = user.NewHumanPasswordCodeAddedEvent(f.ctx, f.agg, value, time.Hour, domain.NotificationTypeEmail, "", "")
++	default:
++		return f.email(t)
++	}
++	events, err := f.c.eventstore.Push(f.ctx, cmd)
++	require.NoError(t, err)
++	return events[0].Sequence()
++}
++func (f *sannFixture) verify(kind, code string) error {
++	switch kind {
++	case "init":
++		return f.c.HumanVerifyInitCode(f.ctx, f.agg.ID, f.agg.ResourceOwner, code, "", "", f.gen)
++	case "password":
++		_, err := f.c.SetPasswordWithVerifyCode(f.ctx, f.agg.ResourceOwner, f.agg.ID, code, "new-password", "", false)
++		return err
++	case "update":
++		return f.c.ChangeUserHuman(f.ctx, &ChangeHuman{ID: f.agg.ID, ResourceOwner: f.agg.ResourceOwner, Password: &Password{PasswordCode: code, Password: "new-password"}}, f.gen.Alg())
++	case "email-v2":
++		_, err := f.c.verifyUserEmailWithGenerator(f.ctx, f.agg.ID, code, f.gen)
++		return err
++	default:
++		_, err := f.c.VerifyHumanEmail(f.ctx, f.agg.ID, code, f.agg.ResourceOwner, "", "", f.gen)
++		return err
++	}
++}
++func TestSannT3InitAndPasswordsPostgres(t *testing.T) {
++	for _, kind := range []string{"init", "password", "update", "mixed"} {
++		t.Run(kind, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			issue := kind
++			if kind == "update" || kind == "mixed" {
++				issue = "password"
++			}
++			f.issue(t, issue)
++			for i := 0; i < 5; i++ {
++				path := kind
++				if kind == "mixed" {
++					path = "password"
++					if i >= 3 {
++						path = "update"
++					}
++				}
++				require.Error(t, f.verify(path, "wrong"))
++			}
++			path := kind
++			if kind == "mixed" {
++				path = "update"
++			}
++			require.ErrorContains(t, f.verify(path, "a"), "COMMAND-SannKodeBrukt")
++		})
++	}
++}
++
++func TestSannT2ReplacementPostgres(t *testing.T) {
++	for _, kind := range []string{"email", "email-v2", "init", "password", "update"} {
++		t.Run(kind, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			issue := kind
++			if kind == "email-v2" {
++				issue = "email"
++			}
++			if kind == "update" {
++				issue = "password"
++			}
++			f.issue(t, issue)
++			for i := 0; i < 5; i++ {
++				require.Error(t, f.verify(kind, "wrong"))
++			}
++			require.ErrorContains(t, f.verify(kind, "a"), "COMMAND-SannKodeBrukt")
++			f.issue(t, issue)
++			require.NoError(t, f.verify(kind, "a"), "a new generation must have fresh attempts")
++			f.issue(t, issue)
++			require.NoError(t, f.verify(kind, "a"), "a generation after success must also work")
++		})
++	}
++}
++func TestSannT3SecondAttemptAndCombinedUpdatePostgres(t *testing.T) {
++	for _, combined := range []bool{false, true} {
++		t.Run(map[bool]string{false: "second-attempt", true: "combined-email-and-password"}[combined], func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			f.issue(t, "password")
++			require.Error(t, f.verify("password", "wrong"))
++			change := &ChangeHuman{ID: f.agg.ID, ResourceOwner: f.agg.ResourceOwner, Password: &Password{PasswordCode: "a", Password: "new-password"}}
++			if combined {
++				change.Email = &Email{Address: "new@example.invalid", Verified: true}
++			}
++			require.NoError(t, f.c.ChangeUserHuman(f.ctx, change, f.gen.Alg()))
++			model, err := f.c.passwordWriteModel(f.ctx, f.agg.ID, f.agg.ResourceOwner)
++			require.NoError(t, err)
++			require.Equal(t, "$plain$x$new-password", model.EncodedHash)
++		})
++	}
++}
++// Fra v4.20.5 laster upstream bare passordsjekkene etter siste nullstilling av feiltelleren.
++// Forsøkene per kode hører til kodens generasjon og skal telles videre etter en vellykket passordsjekk.
++func TestSannT3PasswordCheckKeepsCodeAttemptsPostgres(t *testing.T) {
++	for _, kind := range []string{"password", "update"} {
++		t.Run(kind, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			f.issue(t, "password")
++			for i := 0; i < 3; i++ {
++				require.Error(t, f.verify(kind, "wrong"))
++			}
++			_, err := f.c.eventstore.Push(f.ctx, user.NewHumanPasswordCheckSucceededEvent(f.ctx, f.agg, nil))
++			require.NoError(t, err)
++			for i := 0; i < 2; i++ {
++				require.Error(t, f.verify(kind, "wrong"))
++			}
++			require.ErrorContains(t, f.verify(kind, "a"), "COMMAND-SannKodeBrukt")
++		})
++	}
++}
++
++func TestSannT4PublicIssuancePostgres(t *testing.T) {
++	for _, kind := range []string{"email", "init", "password"} {
++		t.Run(kind, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			f.issue(t, kind)
++			privileged := f.ctx
++			f.ctx = authz.SetCtxData(f.ctx, authz.CtxData{UserID: "LOGIN", OrgID: f.agg.ResourceOwner})
++			issue := func() error {
++				switch kind {
++				case "init":
++					_, err := f.c.ResendInitialMail(f.ctx, f.agg.ID, "", f.agg.ResourceOwner, f.gen, "")
++					return err
++				case "password":
++					_, err := f.c.RequestSetPassword(f.ctx, f.agg.ID, f.agg.ResourceOwner, domain.NotificationTypeEmail, "")
++					return err
++				default:
++					_, err := f.c.CreateHumanEmailVerificationCode(f.ctx, f.agg.ID, f.agg.ResourceOwner, f.gen, "")
++					return err
++				}
++			}
++			for i := 0; i < 10; i++ {
++				require.NoError(t, issue())
++			}
++			require.ErrorContains(t, issue(), "COMMAND-SannForMangeKoder")
++			f.ctx = privileged
++			require.NoError(t, issue(), "administrative issuance is exempt from the public limit")
++		})
++	}
++}
++
++// The provider owns both the code and its expiry. Neither path may require a
++// local encrypted code or reject the provider's valid result on local expiry.
++func TestSannExternalSMSPasswordContractPostgres(t *testing.T) {
++	for _, kind := range []string{"password", "update"} {
++		t.Run(kind, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			_, err := f.c.eventstore.Push(f.ctx, user.NewHumanPasswordCodeAddedEvent(f.ctx, f.agg, nil, time.Nanosecond, domain.NotificationTypeSms, "", "mock-provider"), user.NewHumanPasswordCodeSentEvent(f.ctx, f.agg, &senders.CodeGeneratorInfo{ID: "mock-provider", VerificationID: "mock-verification"}))
++			require.NoError(t, err)
++			verifier := notifmock.NewMockCodeGenerator(gomock.NewController(t))
++			verifier.EXPECT().VerifyCode("mock-verification", "a").Return(nil).Times(1)
++			f.c.phoneCodeVerifier = func(_ context.Context, id string) (senders.CodeGenerator, error) {
++				require.Equal(t, "mock-provider", id)
++				return verifier, nil
++			}
++			require.NoError(t, f.verify(kind, "a"))
++		})
++	}
++}
++func TestSannT4LoginClientRolePostgres(t *testing.T) {
++	for _, role := range []string{domain.RoleIAMLoginClient, "IAM_OWNER"} {
++		for _, kind := range []string{"email", "password"} {
++			t.Run(role+"/"+kind, func(t *testing.T) {
++				f := newSannFixture(t)
++				f.passwords(t)
++				f.issue(t, kind)
++				ia := &instance.NewAggregate(f.agg.InstanceID).Aggregate
++				ia.InstanceID = f.agg.InstanceID
++				_, err := f.c.eventstore.Push(f.ctx, instance.NewMemberAddedEvent(f.ctx, ia, "test-client", role))
++				require.NoError(t, err)
++				f.ctx = authz.SetCtxData(f.ctx, authz.CtxData{UserID: "test-client", OrgID: f.agg.ResourceOwner})
++				issue := func() error {
++					if kind == "email" {
++						_, e := f.c.sendUserEmailCodeWithGenerator(f.ctx, f.agg.ID, f.gen, true, "", false)
++						return e
++					}
++					_, _, e := f.c.requestPasswordReset(f.ctx, f.agg.ID, true, "", domain.NotificationTypeEmail)
++					return e
++				}
++				for i := 0; i < 10; i++ {
++					require.NoError(t, issue())
++				}
++				err = issue()
++				if role == domain.RoleIAMLoginClient {
++					require.ErrorContains(t, err, "COMMAND-SannForMangeKoder")
++				} else {
++					require.NoError(t, err, "administrators must not use public slots")
++				}
++			})
++		}
++	}
++}
++
++type sannQuerier struct {
++	eventstore.Querier
++	after func(*eventstore.SearchQueryBuilder)
++}
++
++func (q sannQuerier) FilterToReducer(ctx context.Context, query *eventstore.SearchQueryBuilder, r eventstore.Reducer) error {
++	err := q.Querier.FilterToReducer(ctx, query, r)
++	if err == nil && q.after != nil {
++		q.after(query)
++	}
++	return err
++}
++
++type sannAfterPusher struct {
++	eventstore.Pusher
++	after func([]eventstore.Event, error) ([]eventstore.Event, error)
++}
++
++func (p sannAfterPusher) Push(ctx context.Context, client database.ContextQueryExecuter, cmds ...eventstore.Command) ([]eventstore.Event, error) {
++	events, err := p.Pusher.Push(ctx, client, cmds...)
++	return p.after(events, err)
++}
++func (f *sannFixture) hold(t *testing.T, stage, kind string) (<-chan struct{}, func()) {
++	t.Helper()
++	ready, release := make(chan struct{}), make(chan struct{})
++	var held atomic.Bool
++	wait := func() {
++		close(ready)
++		select {
++		case <-release:
++		case <-f.ctx.Done():
++		}
++	}
++	var q eventstore.Querier = esql.NewPostgres(f.db)
++	var p eventstore.Pusher = v3.NewEventstore(f.db)
++	if stage == "read" {
++		typ := user.HumanEmailCodeAddedType
++		if kind == "password" {
++			typ = user.HumanPasswordCodeAddedType
++		}
++		if kind == "init" {
++			typ = user.HumanInitialCodeAddedType
++		}
++		q = sannQuerier{Querier: q, after: func(query *eventstore.SearchQueryBuilder) {
++			if len(query.GetQueries()) > 0 && slices.Contains(query.GetQueries()[0].GetEventTypes(), typ) && held.CompareAndSwap(false, true) {
++				wait()
++			}
++		}}
++	} else {
++		p = sannAfterPusher{Pusher: p, after: func(events []eventstore.Event, err error) ([]eventstore.Event, error) {
++			if err == nil && len(events) > 0 && (events[0].Type() == user.HumanEmailVerificationFailedType || events[0].Type() == user.HumanInitializedCheckFailedType || events[0].Type() == user.HumanPasswordCodeCheckFailedType) && held.CompareAndSwap(false, true) {
++				wait()
++			}
++			return events, err
++		}}
++	}
++	f.c.eventstore = sannTestEventstore(p, q)
++	return ready, func() { close(release) }
++}
++func sannReady(t *testing.T, ch <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(10 * time.Second):
++		t.Fatal("test barrier was not reached")
++	}
++}
++func sannResult(t *testing.T, ch <-chan error) error {
++	t.Helper()
++	select {
++	case err := <-ch:
++		return err
++	case <-time.After(10 * time.Second):
++		t.Fatal("held call did not finish")
++		return nil
++	}
++}
++func (f *sannFixture) count(t *testing.T, typ eventstore.EventType, g uint64) int {
++	t.Helper()
++	var count int
++	err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND aggregate_id=$2 AND event_type=$3 AND (payload->>'sannGeneration')::bigint=$4`, f.agg.InstanceID, f.agg.ID, typ, g).Scan(&count)
++	require.NoError(t, err)
++	return count
++}
++func TestSannT10DelayedGenerationsPostgres(t *testing.T) {
++	for _, lastSlot := range []bool{false, true} {
++		t.Run(map[bool]string{false: "old-A-cannot-charge-B", true: "old-slot-five-stays-reserved"}[lastSlot], func(t *testing.T) {
++			f := newSannFixture(t)
++			ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++			defer cancel()
++			f.ctx = ctx
++			a := f.email(t)
++			if lastSlot {
++				for i := 0; i < 4; i++ {
++					require.Error(t, f.verify("email", "wrong"))
++				}
++			}
++			var comparisons atomic.Int32
++			f.gen = crypto.NewEncryptionGenerator(crypto.GeneratorConfig{Expiry: time.Hour}, sannBeforeDecrypt{EncryptionAlgorithm: f.gen.Alg(), before: func() { comparisons.Add(1) }})
++			ready, release := f.hold(t, "read", "email")
++			result := make(chan error, 1)
++			go func() { result <- f.verify("email", "wrong") }()
++			sannReady(t, ready)
++			if lastSlot {
++				require.Error(t, f.verify("email", "wrong"))
++			}
++			b := f.email(t)
++			release()
++			require.Error(t, sannResult(t, result))
++			require.Equal(t, int32(1), comparisons.Load(), "a lost slot must not compare; an old generation takes only its own slot")
++			expected := 1
++			if lastSlot {
++				expected = 5
++			}
++			require.Equal(t, expected, f.count(t, user.HumanEmailVerificationFailedType, a))
++			require.Zero(t, f.count(t, user.HumanEmailVerificationFailedType, b))
++			for i := 0; i < 4; i++ {
++				require.Error(t, f.verify("email", "wrong"))
++			}
++			require.NoError(t, f.verify("email", "a"), "B must retain all five slots")
++		})
++	}
++}
++func TestSannT10ConsumedWhileReservedPostgres(t *testing.T) {
++	f := newSannFixture(t)
++	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++	defer cancel()
++	f.ctx = ctx
++	f.email(t)
++	ready, release := f.hold(t, "reserved", "email")
++	result := make(chan error, 1)
++	go func() { result <- f.verify("email", "a") }()
++	sannReady(t, ready)
++	require.NoError(t, f.verify("email", "a"))
++	release()
++	require.ErrorContains(t, sannResult(t, result), "COMMAND-SannKodeBrukt")
++	var count int
++	err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND event_type=$2`, f.agg.InstanceID, user.HumanEmailVerifiedType).Scan(&count)
++	require.NoError(t, err)
++	require.Equal(t, 1, count)
++}
++func TestSannT10PasswordChangedWhileHeldPostgres(t *testing.T) {
++	for _, path := range []string{"password", "update"} {
++		for _, stage := range []string{"read", "reserved"} {
++			for _, change := range []string{"old-password", "administrator", "update"} {
++				t.Run(path+"/"+stage+"/"+change, func(t *testing.T) {
++					f := newSannFixture(t)
++					f.passwords(t)
++					f.issue(t, "password")
++					ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++					defer cancel()
++					f.ctx = ctx
++					ready, release := f.hold(t, stage, "password")
++					result := make(chan error, 1)
++					go func() { result <- f.verify(path, "a") }()
++					sannReady(t, ready)
++					var err error
++					switch change {
++					case "old-password":
++						_, err = f.c.ChangePassword(f.ctx, f.agg.ResourceOwner, f.agg.ID, "old-password", "changed-password", "", false)
++					case "administrator":
++						_, err = f.c.SetPassword(f.ctx, f.agg.ResourceOwner, f.agg.ID, "changed-password", false)
++					default:
++						err = f.c.ChangeUserHuman(f.ctx, &ChangeHuman{ID: f.agg.ID, ResourceOwner: f.agg.ResourceOwner, Password: &Password{Password: "changed-password"}}, f.gen.Alg())
++					}
++					require.NoError(t, err)
++					release()
++					require.ErrorContains(t, sannResult(t, result), "COMMAND-SannKodeBrukt")
++					wm, err := f.c.passwordWriteModel(f.ctx, f.agg.ID, f.agg.ResourceOwner)
++					require.NoError(t, err)
++					require.Equal(t, "$plain$x$changed-password", wm.EncodedHash)
++				})
++			}
++		}
++	}
++}
++func TestSannT10OtherInvalidationsPostgres(t *testing.T) {
++	for _, kind := range []string{"email", "email-v2", "init", "password", "update"} {
++		for _, change := range []string{"locked", "deactivated", "removed", "email-changed", "new-code"} {
++			t.Run(kind+"/"+change, func(t *testing.T) {
++				f := newSannFixture(t)
++				f.passwords(t)
++				issue := kind
++				if kind == "email-v2" {
++					issue = "email"
++				}
++				if kind == "update" {
++					issue = "password"
++				}
++				f.issue(t, issue)
++				ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++				defer cancel()
++				f.ctx = ctx
++				ready, release := f.hold(t, "reserved", issue)
++				result := make(chan error, 1)
++				go func() { result <- f.verify(kind, "a") }()
++				sannReady(t, ready)
++				var cmd eventstore.Command
++				switch change {
++				case "locked":
++					cmd = user.NewUserLockedEvent(f.ctx, f.agg)
++				case "deactivated":
++					cmd = user.NewUserDeactivatedEvent(f.ctx, f.agg)
++				case "removed":
++					cmd = user.NewUserRemovedEvent(f.ctx, f.agg, f.agg.ID, nil, false)
++				case "email-changed":
++					cmd = user.NewHumanEmailChangedEvent(f.ctx, f.agg, "new@example.invalid")
++				default:
++					f.issue(t, issue)
++				}
++				if cmd != nil {
++					_, err := f.c.eventstore.Push(f.ctx, cmd)
++					require.NoError(t, err)
++				}
++				release()
++				require.ErrorContains(t, sannResult(t, result), "COMMAND-SannKodeBrukt")
++			})
++		}
++	}
++}
++
++// Pause the real INSERT after PostgreSQL has assigned its sequence. A lock
++// commits at that exact sequence, forcing events2_pkey, rollback and a new TX.
++func TestSannT10Events2PrimaryKeyRetryPostgres(t *testing.T) {
++	f := newSannFixture(t)
++	g := f.email(t)
++	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++	defer cancel()
++	f.ctx = ctx
++	const lockID = 435528
++	control, err := f.db.DB.Conn(ctx)
++	require.NoError(t, err)
++	defer control.Close()
++	_, err = control.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID)
++	require.NoError(t, err)
++	defer control.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
++	_, err = f.db.DB.ExecContext(ctx, `CREATE OR REPLACE FUNCTION eventstore.sann_hold_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_type='user.human.email.verified' THEN PERFORM pg_advisory_xact_lock(435528); END IF; RETURN NEW; END $$; CREATE TRIGGER sann_hold_success BEFORE INSERT ON eventstore.events2 FOR EACH ROW EXECUTE FUNCTION eventstore.sann_hold_success()`)
++	require.NoError(t, err)
++	defer func() {
++		control.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
++		cancel()
++		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
++		defer stop()
++		f.db.DB.ExecContext(cleanup, `DROP TRIGGER IF EXISTS sann_hold_success ON eventstore.events2; DROP FUNCTION IF EXISTS eventstore.sann_hold_success()`)
++	}()
++	var collisions, successPushes, comparisons atomic.Int32
++	f.gen = crypto.NewEncryptionGenerator(crypto.GeneratorConfig{Expiry: time.Hour}, sannBeforeDecrypt{EncryptionAlgorithm: f.gen.Alg(), before: func() { comparisons.Add(1) }})
++	wrapped := sannPusher{Pusher: v3.NewEventstore(f.db), before: func(_ context.Context, _ database.ContextQueryExecuter, cmds []eventstore.Command) {
++		if cmds[0].Type() == user.HumanEmailVerifiedType {
++			successPushes.Add(1)
++		}
++	}}
++	pusher := sannAfterPusher{Pusher: wrapped, after: func(events []eventstore.Event, err error) ([]eventstore.Event, error) {
++		var pgErr *pgconn.PgError
++		if errors.As(err, &pgErr) && pgErr.ConstraintName == "events2_pkey" {
++			collisions.Add(1)
++		}
++		return events, err
++	}}
++	f.c.eventstore = sannTestEventstore(pusher, esql.NewPostgres(f.db))
++	result := make(chan error, 1)
++	go func() { result <- f.verify("email", "a") }()
++	waiters := 0
++	deadline := time.Now().Add(5 * time.Second)
++	for time.Now().Before(deadline) {
++		err = f.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=$1 AND NOT granted`, lockID).Scan(&waiters)
++		require.NoError(t, err)
++		if waiters > 0 {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	require.Equal(t, 1, waiters, "success must be paused after sequence assignment")
++	_, err = f.c.eventstore.Push(ctx, user.NewUserLockedEvent(ctx, f.agg))
++	require.NoError(t, err)
++	_, err = control.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, lockID)
++	require.NoError(t, err)
++	require.ErrorContains(t, sannResult(t, result), "COMMAND-SannKodeBrukt")
++	require.Equal(t, int32(1), collisions.Load(), "must observe the real events2_pkey conflict")
++	require.Equal(t, int32(2), successPushes.Load(), "must retry success with a new transaction")
++	require.Equal(t, int32(1), comparisons.Load(), "retry must not compare or reserve again")
++	require.Equal(t, 1, f.count(t, user.HumanEmailVerificationFailedType, g), "retry must reuse the first reservation")
++	var successes int
++	err = f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND event_type=$2`, f.agg.InstanceID, user.HumanEmailVerifiedType).Scan(&successes)
++	require.NoError(t, err)
++	require.Zero(t, successes)
++}
++
++type sannEventTime struct {
++	eventstore.Event
++	created time.Time
++}
++
++func (e sannEventTime) CreatedAt() time.Time { return e.created }
++func TestSannT4HourRolloverPostgres(t *testing.T) {
++	f := newSannFixture(t)
++	f.passwords(t)
++	calls := 0
++	p := sannAfterPusher{Pusher: v3.NewEventstore(f.db), after: func(events []eventstore.Event, err error) ([]eventstore.Event, error) {
++		calls++
++		if err == nil && calls == 1 {
++			events[0] = sannEventTime{Event: events[0], created: events[0].CreatedAt().Add(time.Hour)}
++		}
++		return events, err
++	}}
++	f.c.eventstore = sannTestEventstore(p, esql.NewPostgres(f.db))
++	f.ctx = authz.SetCtxData(f.ctx, authz.CtxData{UserID: "LOGIN", OrgID: f.agg.ResourceOwner})
++	_, err := f.c.CreateHumanEmailVerificationCode(f.ctx, f.agg.ID, f.agg.ResourceOwner, f.gen, "")
++	require.NoError(t, err)
++	require.Equal(t, 2, calls, "an issuance that crossed its hour must roll back and reserve in the current hour")
++	var count int
++	err = f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND event_type=$2`, f.agg.InstanceID, user.HumanEmailCodeAddedType).Scan(&count)
++	require.NoError(t, err)
++	require.Equal(t, 1, count)
++}
++
++func TestSannT4StaleIssuanceCountPostgres(t *testing.T) {
++	f := newSannFixture(t)
++	f.passwords(t)
++	f.ctx = authz.SetCtxData(f.ctx, authz.CtxData{UserID: "LOGIN", OrgID: f.agg.ResourceOwner})
++	issue := func() error {
++		_, err := f.c.CreateHumanEmailVerificationCode(f.ctx, f.agg.ID, f.agg.ResourceOwner, f.gen, "")
++		return err
++	}
++	for i := 0; i < 9; i++ {
++		require.NoError(t, issue())
++	}
++	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++	defer cancel()
++	f.ctx = ctx
++	ready, release := make(chan struct{}), make(chan struct{})
++	var held atomic.Bool
++	q := sannQuerier{Querier: esql.NewPostgres(f.db), after: func(query *eventstore.SearchQueryBuilder) {
++		types := query.GetQueries()[0].GetEventTypes()
++		if len(types) == 2 && slices.Contains(types, user.HumanEmailCodeAddedType) && held.CompareAndSwap(false, true) {
++			close(ready)
++			select {
++			case <-release:
++			case <-ctx.Done():
++			}
++		}
++	}}
++	f.c.eventstore = sannTestEventstore(v3.NewEventstore(f.db), q)
++	result := make(chan error, 1)
++	go func() { result <- issue() }()
++	sannReady(t, ready)
++	require.NoError(t, issue())
++	close(release)
++	require.ErrorContains(t, sannResult(t, result), "COMMAND-SannForMangeKoder")
++	var count int
++	err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.events2 WHERE instance_id=$1 AND event_type=$2`, f.agg.InstanceID, user.HumanEmailCodeAddedType).Scan(&count)
++	require.NoError(t, err)
++	require.Equal(t, 10, count)
++}
++func TestSannMissingAndExpiredCodesDoNotReservePostgres(t *testing.T) {
++	for _, kind := range []string{"email-v2", "password", "update"} {
++		for _, expired := range []bool{false, true} {
++			t.Run(kind+map[bool]string{false: "/missing", true: "/expired"}[expired], func(t *testing.T) {
++				f := newSannFixture(t)
++				f.passwords(t)
++				if expired {
++					value := &crypto.CryptoValue{CryptoType: crypto.TypeEncryption, Algorithm: "enc", KeyID: "id", Crypted: []byte("a")}
++					var cmd eventstore.Command = user.NewHumanEmailCodeAddedEvent(f.ctx, f.agg, value, time.Nanosecond, "", true, "")
++					if kind != "email-v2" {
++						cmd = user.NewHumanPasswordCodeAddedEvent(f.ctx, f.agg, value, time.Nanosecond, domain.NotificationTypeEmail, "", "")
++					}
++					_, err := f.c.eventstore.Push(f.ctx, cmd)
++					require.NoError(t, err)
++				}
++				require.Error(t, f.verify(kind, "a"))
++				var count int
++				err := f.db.DB.QueryRow(`SELECT count(*) FROM eventstore.unique_constraints WHERE instance_id=$1 AND unique_type='sann_code_attempt'`, f.agg.InstanceID).Scan(&count)
++				require.NoError(t, err)
++				require.Zero(t, count, "unusable local codes must be rejected before reserving")
++			})
++		}
++	}
++}
++func TestSannT10PhoneChangeInvalidatesPasswordPostgres(t *testing.T) {
++	for _, path := range []string{"password", "update"} {
++		t.Run(path, func(t *testing.T) {
++			f := newSannFixture(t)
++			f.passwords(t)
++			f.issue(t, "password")
++			ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
++			defer cancel()
++			f.ctx = ctx
++			ready, release := f.hold(t, "reserved", "password")
++			result := make(chan error, 1)
++			go func() { result <- f.verify(path, "a") }()
++			sannReady(t, ready)
++			_, err := f.c.eventstore.Push(f.ctx, user.NewHumanPhoneChangedEvent(f.ctx, f.agg, domain.PhoneNumber("+12025550123")))
++			require.NoError(t, err)
++			release()
++			require.ErrorContains(t, sannResult(t, result), "COMMAND-SannKodeBrukt")
++		})
++	}
++}
+diff --git a/internal/command/user_sann_code_test.go b/internal/command/user_sann_code_test.go
+new file mode 100644
+index 0000000..6198650
+--- /dev/null
++++ b/internal/command/user_sann_code_test.go
+@@ -0,0 +1,50 @@
++package command
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"go.uber.org/mock/gomock"
++	"golang.org/x/text/language"
++
++	"github.com/zitadel/zitadel/internal/crypto"
++	"github.com/zitadel/zitadel/internal/domain"
++	"github.com/zitadel/zitadel/internal/eventstore"
++	"github.com/zitadel/zitadel/internal/eventstore/repository/mock"
++	"github.com/zitadel/zitadel/internal/repository/user"
++)
++
++// T1: replay a live generation and five reservations through both email entry points.
++func TestSannT1EmailExhausted(t *testing.T) {
++	for _, v2 := range []bool{false, true} {
++		t.Run(map[bool]string{false: "v1", true: "v2"}[v2], func(t *testing.T) {
++			ctx := context.Background()
++			agg := &user.NewAggregate("sann-user", "sann-org").Aggregate
++			added := eventFromEventPusher(user.NewHumanAddedEvent(ctx, agg, "sann-user", "Test", "User", "", "", language.English, domain.GenderUnspecified, "test@example.invalid", false))
++			issued := eventFromEventPusherWithCreationDateNow(user.NewHumanEmailCodeAddedEvent(ctx, agg, &crypto.CryptoValue{CryptoType: crypto.TypeEncryption, Algorithm: "enc", KeyID: "id", Crypted: []byte("a")}, time.Hour, "", true, ""))
++			issued.Seq = 10
++			events := []eventstore.Event{added, issued}
++			for i := 0; i < 5; i++ {
++				failed := eventFromEventPusher(user.NewHumanEmailVerificationFailedEvent(ctx, agg))
++				failed.Seq = uint64(11 + i)
++				failed.Data = []byte(`{"sannGeneration":10}`)
++				events = append(events, failed)
++			}
++			c := &Commands{eventstore: expectEventstore(expectFilter(events...), func(m *mock.MockRepository) {
++				m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).Return([]eventstore.Event{eventFromEventPusher(user.NewHumanEmailVerifiedEvent(ctx, agg))}, nil).MaxTimes(1)
++			})(t)}
++			gen := GetMockSecretGenerator(t)
++			var err error
++			if v2 {
++				_, err = c.verifyUserEmailWithGenerator(ctx, "sann-user", "a", gen)
++			} else {
++				_, err = c.VerifyHumanEmail(ctx, "sann-user", "a", "sann-org", "", "", gen)
++			}
++			if err == nil || !strings.Contains(err.Error(), "COMMAND-SannKodeBrukt") {
++				t.Fatal("expected exhausted code error")
++			}
++		})
++	}
++}
+diff --git a/internal/command/user_v2_email.go b/internal/command/user_v2_email.go
+index b96617d..5303f48 100644
+--- a/internal/command/user_v2_email.go
++++ b/internal/command/user_v2_email.go
+@@ -4,8 +4,6 @@ import (
+ 	"context"
+ 	"io"
+ 
+-	"github.com/zitadel/logging"
+-
+ 	"github.com/zitadel/zitadel/internal/crypto"
+ 	"github.com/zitadel/zitadel/internal/domain"
+ 	"github.com/zitadel/zitadel/internal/eventstore"
+@@ -186,6 +184,10 @@ func (c *Commands) sendUserEmailCodeWithGeneratorEvents(ctx context.Context, use
+ 	if err = cmd.AddGeneratedCode(ctx, gen, urlTmpl, returnCode); err != nil {
+ 		return nil, err
+ 	}
++	cmd.limitCode, err = c.sannLoginClient(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	return cmd, nil
+ }
+ 
+@@ -221,7 +223,9 @@ type UserEmailEvents struct {
+ 	events     []eventstore.Command
+ 	model      *HumanEmailWriteModel
+ 
+-	plainCode *string
++	limitCode    bool
++	verifiedCode *sannCode
++	plainCode    *string
+ }
+ 
+ // NewUserEmailEvents constructs a UserEmailEvents with a Human Email Write Model,
+@@ -300,19 +304,24 @@ func (c *UserEmailEvents) VerifyCode(ctx context.Context, code string, gen crypt
+ 		return zerrors.ThrowInvalidArgument(nil, "COMMAND-Fia4a", "Errors.User.Code.Empty")
+ 	}
+ 
+-	err := crypto.VerifyCode(c.model.CodeCreationDate, c.model.CodeExpiry, c.model.Code, code, gen.Alg())
+-	if err == nil {
+-		c.events = append(c.events, user.NewHumanEmailVerifiedEvent(ctx, c.aggregate))
+-		return nil
++	if err := (&Commands{eventstore: c.eventstore}).sannVerifyCode(ctx, sannEmailCode(c.model), code, gen.Alg()); err != nil {
++		return sannVerificationError(err, "COMMAND-eis9R")
+ 	}
+-	_, err = c.eventstore.Push(ctx, user.NewHumanEmailVerificationFailedEvent(ctx, c.aggregate))
+-	logging.WithFields("id", "COMMAND-Zoo6b", "userID", c.aggregate.ID).OnError(err).Error("NewHumanEmailVerificationFailedEvent push failed")
+-	return zerrors.ThrowInvalidArgument(err, "COMMAND-eis9R", "Errors.User.Code.Invalid")
++	verified := sannEmailCode(c.model)
++	c.verifiedCode = &verified
++	c.events = append(c.events, user.NewHumanEmailVerifiedEvent(ctx, c.aggregate))
++	return nil
+ }
+ 
+ // Push all events to the eventstore and Reduce them into the Model.
+ func (c *UserEmailEvents) Push(ctx context.Context) (*domain.Email, error) {
+-	pushedEvents, err := c.eventstore.Push(ctx, c.events...)
++	var pushedEvents []eventstore.Event
++	var err error
++	if c.verifiedCode != nil {
++		pushedEvents, err = (&Commands{eventstore: c.eventstore}).sannPushSuccess(ctx, *c.verifiedCode, c.events...)
++	} else {
++		pushedEvents, err = (&Commands{eventstore: c.eventstore}).sannPushCode(ctx, "email", c.limitCode, c.events...)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/command/user_v2_email_test.go b/internal/command/user_v2_email_test.go
+index 2965787..140d9ca 100644
+--- a/internal/command/user_v2_email_test.go
++++ b/internal/command/user_v2_email_test.go
+@@ -1900,7 +1900,7 @@ func TestCommands_VerifyUserEmail(t *testing.T) {
+ 								true,
+ 							),
+ 						),
+-						eventFromEventPusher(
++						eventFromEventPusherWithCreationDateNow(
+ 							user.NewHumanEmailCodeAddedEvent(context.Background(),
+ 								&user.NewAggregate("user1", "org1").Aggregate,
+ 								&crypto.CryptoValue{
+@@ -2015,7 +2015,7 @@ func TestCommands_verifyUserEmailWithGenerator(t *testing.T) {
+ 								true,
+ 							),
+ 						),
+-						eventFromEventPusher(
++						eventFromEventPusherWithCreationDateNow(
+ 							user.NewHumanEmailCodeAddedEvent(context.Background(),
+ 								&user.NewAggregate("user1", "org1").Aggregate,
+ 								&crypto.CryptoValue{
+diff --git a/internal/command/user_v2_human.go b/internal/command/user_v2_human.go
+index 5d12382..d935b4a 100644
+--- a/internal/command/user_v2_human.go
++++ b/internal/command/user_v2_human.go
+@@ -392,7 +392,15 @@ func (c *Commands) ChangeUserHuman(ctx context.Context, human *ChangeHuman, alg
+ 		human.Details = writeModelToObjectDetails(&existingHuman.WriteModel)
+ 		return nil
+ 	}
+-	err = c.pushAppendAndReduce(ctx, existingHuman, cmds...)
++	if human.Password != nil && human.Password.PasswordCode != "" && human.Password.OldPassword == "" {
++		var events []eventstore.Event
++		events, err = c.sannPushSuccess(ctx, sannV2PasswordCode(existingHuman), cmds...)
++		if err == nil {
++			err = AppendAndReduce(existingHuman, events...)
++		}
++	} else {
++		err = c.pushAppendAndReduce(ctx, existingHuman, cmds...)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -484,14 +492,7 @@ func (c *Commands) changeUserPassword(ctx context.Context, cmds []eventstore.Com
+ 	verification := c.setPasswordWithPermission(wm.AggregateID, wm.ResourceOwner)
+ 	// otherwise check the password code...
+ 	if password.PasswordCode != "" {
+-		verification = c.setPasswordWithVerifyCode(
+-			wm.PasswordCodeCreationDate,
+-			wm.PasswordCodeExpiry,
+-			wm.PasswordCode,
+-			wm.PasswordCodeGeneratorID,
+-			wm.PasswordCodeVerificationID,
+-			password.PasswordCode,
+-		)
++		verification = c.setPasswordWithVerifyCode(sannV2PasswordCode(wm), password.PasswordCode)
+ 	}
+ 	// ...or old password
+ 	if password.OldPassword != "" {
+diff --git a/internal/command/user_v2_model.go b/internal/command/user_v2_model.go
+index 806de97..97bfac0 100644
+--- a/internal/command/user_v2_model.go
++++ b/internal/command/user_v2_model.go
+@@ -44,6 +44,7 @@ type UserV2WriteModel struct {
+ 	InitCodeExpiry       time.Duration
+ 	InitCheckFailedCount uint64
+ 
++	PasswordCodeState          sannCodeState
+ 	PasswordWriteModel         bool
+ 	PasswordEncodedHash        string
+ 	PasswordChangeRequired     bool
+@@ -322,7 +323,13 @@ func (wm *UserV2WriteModel) Reduce() error {
+ 			wm.PasswordCheckFailedCount = 0
+ 			wm.EmptyPasswordCode()
+ 		case *user.HumanPasswordCodeAddedEvent:
++			wm.PasswordCodeState = sannCodeState{Generation: e.Sequence()}
++			wm.PasswordCodeVerificationID = ""
+ 			wm.SetPasswordCode(e)
++		case *user.HumanPasswordCodeCheckFailedEvent:
++			if e.SannGeneration != 0 && e.SannGeneration == wm.PasswordCodeState.Generation {
++				wm.PasswordCodeState.Attempts++
++			}
+ 		case *user.HumanPasswordCodeSentEvent:
+ 			wm.SetPasswordCodeSent(e)
+ 		case *user.UserIDPLinkAddedEvent:
+@@ -398,6 +405,8 @@ func (wm *UserV2WriteModel) SetPhoneCode(code *crypto.CryptoValue, expiry time.D
+ 	wm.PhoneCheckFailedCount = 0
+ }
+ func (wm *UserV2WriteModel) EmptyPasswordCode() {
++	wm.PasswordCodeGeneratorID = ""
++	wm.PasswordCodeVerificationID = ""
+ 	wm.PasswordCode = nil
+ 	wm.PasswordCodeExpiry = 0
+ 	wm.PasswordCodeCreationDate = time.Time{}
+@@ -502,6 +511,7 @@ func (wm *UserV2WriteModel) Query() *eventstore.SearchQueryBuilder {
+ 			user.HumanPasswordChangedType,
+ 			user.UserV1PasswordChangedType,
+ 			user.HumanPasswordCodeAddedType,
++			user.HumanPasswordCodeCheckFailedType, user.HumanPasswordCodeSentType, user.UserV1PasswordCodeSentType,
+ 			user.UserV1PasswordCodeAddedType,
+ 		)
+ 	}
+diff --git a/internal/command/user_v2_password.go b/internal/command/user_v2_password.go
+index ce35b55..0f8297a 100644
+--- a/internal/command/user_v2_password.go
++++ b/internal/command/user_v2_password.go
+@@ -71,7 +71,15 @@ func (c *Commands) requestPasswordReset(ctx context.Context, userID string, retu
+ 	if returnCode {
+ 		plainCode = &passwordCode.Plain
+ 	}
+-	if err = c.pushAppendAndReduce(ctx, model, cmd); err != nil {
++	public, err := c.sannLoginClient(ctx)
++	if err != nil {
++		return nil, nil, err
++	}
++	events, err := c.sannPushCode(ctx, "password", public, cmd)
++	if err == nil {
++		err = AppendAndReduce(model, events...)
++	}
++	if err != nil {
+ 		return nil, nil, err
+ 	}
+ 	return writeModelToObjectDetails(&model.WriteModel), plainCode, nil
+diff --git a/internal/command/user_v2_password_test.go b/internal/command/user_v2_password_test.go
+index cd8bca2..2a33311 100644
+--- a/internal/command/user_v2_password_test.go
++++ b/internal/command/user_v2_password_test.go
+@@ -517,6 +517,8 @@ func TestCommands_requestPasswordReset(t *testing.T) {
+ 								language.English, domain.GenderUnspecified, "email", false),
+ 						),
+ 					),
++					// Sann (0001): kallet har en bruker i konteksten, så sannLoginClient leser instansmedlemskapet før push.
++					expectFilter(),
+ 					expectPush(
+ 						user.NewHumanPasswordCodeAddedEventV2(authz.NewMockContext("instance1", "org1", "userID"), &user.NewAggregate("userID", "org1").Aggregate,
+ 							&crypto.CryptoValue{
+diff --git a/internal/eventstore/repository/mock/repository.mock.impl.go b/internal/eventstore/repository/mock/repository.mock.impl.go
+index b58790f..f4797d4 100644
+--- a/internal/eventstore/repository/mock/repository.mock.impl.go
++++ b/internal/eventstore/repository/mock/repository.mock.impl.go
+@@ -80,7 +80,7 @@ func (m *MockRepository) ExpectInstanceIDsError(err error) *MockRepository {
+ // ExpectPush checks if the expectedCommands are send to the Push method.
+ // The call will sleep at least the amount of passed duration.
+ func (m *MockRepository) ExpectPush(expectedCommands []eventstore.Command, sleep time.Duration) *MockRepository {
+-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
++	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
+ 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
+ 			m.MockPusher.ctrl.T.Helper()
+ 
+@@ -135,7 +135,7 @@ func (m *MockRepository) ExpectPush(expectedCommands []eventstore.Command, sleep
+ func (m *MockRepository) ExpectPushFailed(err error, expectedCommands []eventstore.Command) *MockRepository {
+ 	m.MockPusher.ctrl.T.Helper()
+ 
+-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
++	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
+ 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
+ 			if len(expectedCommands) != len(commands) {
+ 				return nil, fmt.Errorf("unexpected amount of commands: want %d, got %d", len(expectedCommands), len(commands))
+@@ -211,7 +211,7 @@ func (e *mockEvent) CreatedAt() time.Time {
+ }
+ 
+ func (m *MockRepository) ExpectRandomPush(expectedCommands []eventstore.Command) *MockRepository {
+-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
++	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
+ 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
+ 			assert.Len(m.MockPusher.ctrl.T, commands, len(expectedCommands))
+ 
+@@ -237,3 +237,29 @@ func (m *MockRepository) ExpectRandomPushFailed(err error, expectedEvents []even
+ 	)
+ 	return m
+ }
++
++// Match intent types before consuming an expectation, while ExpectPush still
++// asserts the complete aggregate, creator, revision, payload and constraints.
++type commandTypesMatcher struct{ commands []eventstore.Command }
++
++func (m commandTypesMatcher) String() string { return "the expected event types" }
++func (m commandTypesMatcher) Matches(value interface{}) bool {
++	var commands []eventstore.Command
++	switch v := value.(type) {
++	case eventstore.Command:
++		commands = []eventstore.Command{v}
++	case []eventstore.Command:
++		commands = v
++	default:
++		return false
++	}
++	if len(commands) != len(m.commands) {
++		return false
++	}
++	for i, c := range commands {
++		if c.Type() != m.commands[i].Type() {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/internal/repository/user/human.go b/internal/repository/user/human.go
+index 9bc10e5..595f344 100644
+--- a/internal/repository/user/human.go
++++ b/internal/repository/user/human.go
+@@ -252,6 +252,7 @@ func HumanRegisteredEventMapper(event eventstore.Event) (eventstore.Event, error
+ }
+ 
+ type HumanInitialCodeAddedEvent struct {
++	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
+ 	eventstore.BaseEvent `json:"-"`
+ 	Code                 *crypto.CryptoValue `json:"code,omitempty"`
+ 	Expiry               time.Duration       `json:"expiry,omitempty"`
+@@ -361,9 +362,13 @@ func HumanInitializedCheckSucceededEventMapper(event eventstore.Event) (eventsto
+ 
+ type HumanInitializedCheckFailedEvent struct {
+ 	eventstore.BaseEvent `json:"-"`
++	SannGeneration       uint64 `json:"sannGeneration,omitempty"`
+ }
+ 
+ func (e *HumanInitializedCheckFailedEvent) Payload() interface{} {
++	if e.SannGeneration != 0 {
++		return e
++	}
+ 	return nil
+ }
+ 
+@@ -382,9 +387,13 @@ func NewHumanInitializedCheckFailedEvent(ctx context.Context, aggregate *eventst
+ }
+ 
+ func HumanInitializedCheckFailedEventMapper(event eventstore.Event) (eventstore.Event, error) {
+-	return &HumanInitializedCheckFailedEvent{
+-		BaseEvent: *eventstore.BaseEventFromRepo(event),
+-	}, nil
++	e := &HumanInitializedCheckFailedEvent{BaseEvent: *eventstore.BaseEventFromRepo(event)}
++	if len(event.DataAsBytes()) > 0 {
++		if err := event.Unmarshal(e); err != nil {
++			return nil, err
++		}
++	}
++	return e, nil
+ }
+ 
+ type HumanInviteCodeAddedEvent struct {
+diff --git a/internal/repository/user/human_email.go b/internal/repository/user/human_email.go
+index 4caf564..0031572 100644
+--- a/internal/repository/user/human_email.go
++++ b/internal/repository/user/human_email.go
+@@ -92,9 +92,13 @@ func HumanEmailVerifiedEventMapper(event eventstore.Event) (eventstore.Event, er
+ 
+ type HumanEmailVerificationFailedEvent struct {
+ 	eventstore.BaseEvent `json:"-"`
++	SannGeneration       uint64 `json:"sannGeneration,omitempty"`
+ }
+ 
+ func (e *HumanEmailVerificationFailedEvent) Payload() interface{} {
++	if e.SannGeneration != 0 {
++		return e
++	}
+ 	return nil
+ }
+ 
+@@ -113,12 +117,17 @@ func NewHumanEmailVerificationFailedEvent(ctx context.Context, aggregate *events
+ }
+ 
+ func HumanEmailVerificationFailedEventMapper(event eventstore.Event) (eventstore.Event, error) {
+-	return &HumanEmailVerificationFailedEvent{
+-		BaseEvent: *eventstore.BaseEventFromRepo(event),
+-	}, nil
++	e := &HumanEmailVerificationFailedEvent{BaseEvent: *eventstore.BaseEventFromRepo(event)}
++	if len(event.DataAsBytes()) > 0 {
++		if err := event.Unmarshal(e); err != nil {
++			return nil, err
++		}
++	}
++	return e, nil
+ }
+ 
+ type HumanEmailCodeAddedEvent struct {
++	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
+ 	eventstore.BaseEvent `json:"-"`
+ 
+ 	Code              *crypto.CryptoValue `json:"code,omitempty"`
+diff --git a/internal/repository/user/human_password.go b/internal/repository/user/human_password.go
+index 49de702..3fc34bc 100644
+--- a/internal/repository/user/human_password.go
++++ b/internal/repository/user/human_password.go
+@@ -80,6 +80,7 @@ func HumanPasswordChangedEventMapper(event eventstore.Event) (eventstore.Event,
+ }
+ 
+ type HumanPasswordCodeAddedEvent struct {
++	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
+ 	eventstore.BaseEvent `json:"-"`
+ 
+ 	Code              *crypto.CryptoValue     `json:"code,omitempty"`
+diff --git a/internal/repository/user/sann_code.go b/internal/repository/user/sann_code.go
+new file mode 100644
+index 0000000..410d329
+--- /dev/null
++++ b/internal/repository/user/sann_code.go
+@@ -0,0 +1,28 @@
++package user
++
++import (
++	"context"
++
++	"github.com/zitadel/zitadel/internal/eventstore"
++)
++
++const HumanPasswordCodeCheckFailedType = passwordEventPrefix + "code.check.failed"
++
++type HumanPasswordCodeCheckFailedEvent struct {
++	*eventstore.BaseEvent `json:"-"`
++	SannGeneration        uint64 `json:"sannGeneration,omitempty"`
++}
++
++func (e *HumanPasswordCodeCheckFailedEvent) SetBaseEvent(base *eventstore.BaseEvent) {
++	e.BaseEvent = base
++}
++func (e *HumanPasswordCodeCheckFailedEvent) Payload() interface{} { return e }
++func (e *HumanPasswordCodeCheckFailedEvent) UniqueConstraints() []*eventstore.UniqueConstraint {
++	return nil
++}
++func NewHumanPasswordCodeCheckFailedEvent(ctx context.Context, agg *eventstore.Aggregate, g uint64) *HumanPasswordCodeCheckFailedEvent {
++	return &HumanPasswordCodeCheckFailedEvent{BaseEvent: eventstore.NewBaseEventForPush(ctx, agg, HumanPasswordCodeCheckFailedType), SannGeneration: g}
++}
++func init() {
++	eventstore.RegisterFilterEventMapper(AggregateType, HumanPasswordCodeCheckFailedType, eventstore.GenericEventMapper[HumanPasswordCodeCheckFailedEvent])
++}
+diff --git a/internal/static/i18n/en.yaml b/internal/static/i18n/en.yaml
+index 4598ad4..1ffafcb 100644
+--- a/internal/static/i18n/en.yaml
++++ b/internal/static/i18n/en.yaml
+@@ -144,6 +144,8 @@ Errors:
+       Reserved: "Username is already taken"
+       Empty: "Username is empty"
+     Code:
++      Exhausted: "This code no longer works. Request a new code."
++      TooMany: "Too many codes requested. Try again at the start of the next hour."
+       Empty: "Code is empty"
+       NotFound: "Code not found"
+       Expired: "Code is expired"
+diff --git a/internal/static/i18n/ja.yaml b/internal/static/i18n/ja.yaml
+index 40f2aec..51e8cda 100644
+--- a/internal/static/i18n/ja.yaml
++++ b/internal/static/i18n/ja.yaml
+@@ -144,6 +144,8 @@ Errors:
+       Reserved: "ユーザー名はすでに使用されています"
+       Empty: "ユーザー名が空です"
+     Code:
++      Exhausted: "Koden virker ikke lenger. Be om en ny kode."
++      TooMany: "Du har bedt om for mange koder. Prøv igjen neste klokketime."
+       Empty: "コードは空です"
+       NotFound: "コードが見つかりません"
+       Expired: "有効期限切れのコードです"
