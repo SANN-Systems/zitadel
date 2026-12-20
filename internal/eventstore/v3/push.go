@@ -18,6 +18,10 @@ import (
 )
 
 func (es *Eventstore) Push(ctx context.Context, client database.ContextQueryExecuter, commands ...eventstore.Command) (events []eventstore.Event, err error) {
+	// Before both write paths and before any SQL (sann.kart#2938).
+	if err = sannEpostGuard(ctx, commands); err != nil {
+		return nil, err
+	}
 	ctx, span := tracing.NewSpan(ctx)
 	defer func() { span.EndWithError(err) }()
 
