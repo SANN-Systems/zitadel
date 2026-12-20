@@ -490,6 +490,9 @@ Errors:
       HasNumber: パスワードに数字を含める必要があります
       HasSymbol: パスワードに記号を含める必要があります
     Code:
+      Exhausted: "Koden virker ikke lenger. Be om en ny kode."
+      LinkExhausted: "Lenken virker ikke lenger. Bruk Glemt passord, eller be om en ny invitasjon."
+      TooMany: "Du har bedt om for mange koder. Prøv igjen neste klokketime."
       Expired: 有効期限切れのコードです
       Invalid: 無効なコードです
       Empty: コードが空です
