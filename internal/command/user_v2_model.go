@@ -44,6 +44,7 @@ type UserV2WriteModel struct {
 	InitCodeExpiry       time.Duration
 	InitCheckFailedCount uint64
 
+	PasswordCodeState          sannCodeState
 	PasswordWriteModel         bool
 	PasswordEncodedHash        string
 	PasswordChangeRequired     bool
@@ -322,7 +323,13 @@ func (wm *UserV2WriteModel) Reduce() error {
 			wm.PasswordCheckFailedCount = 0
 			wm.EmptyPasswordCode()
 		case *user.HumanPasswordCodeAddedEvent:
+			wm.PasswordCodeState = sannCodeState{Generation: e.Sequence()}
+			wm.PasswordCodeVerificationID = ""
 			wm.SetPasswordCode(e)
+		case *user.HumanPasswordCodeCheckFailedEvent:
+			if e.SannGeneration != 0 && e.SannGeneration == wm.PasswordCodeState.Generation {
+				wm.PasswordCodeState.Attempts++
+			}
 		case *user.HumanPasswordCodeSentEvent:
 			wm.SetPasswordCodeSent(e)
 		case *user.UserIDPLinkAddedEvent:
@@ -398,6 +405,8 @@ func (wm *UserV2WriteModel) SetPhoneCode(code *crypto.CryptoValue, expiry time.D
 	wm.PhoneCheckFailedCount = 0
 }
 func (wm *UserV2WriteModel) EmptyPasswordCode() {
+	wm.PasswordCodeGeneratorID = ""
+	wm.PasswordCodeVerificationID = ""
 	wm.PasswordCode = nil
 	wm.PasswordCodeExpiry = 0
 	wm.PasswordCodeCreationDate = time.Time{}
@@ -502,6 +511,7 @@ func (wm *UserV2WriteModel) Query() *eventstore.SearchQueryBuilder {
 			user.HumanPasswordChangedType,
 			user.UserV1PasswordChangedType,
 			user.HumanPasswordCodeAddedType,
+			user.HumanPasswordCodeCheckFailedType, user.HumanPasswordCodeSentType, user.UserV1PasswordCodeSentType,
 			user.UserV1PasswordCodeAddedType,
 		)
 	}

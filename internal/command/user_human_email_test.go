@@ -586,7 +586,7 @@ func TestCommandSide_VerifyHumanEmail(t *testing.T) {
 								true,
 							),
 						),
-						eventFromEventPusher(
+						eventFromEventPusherWithCreationDateNow(
 							user.NewHumanEmailCodeAddedEvent(context.Background(),
 								&user.NewAggregate("user1", "org1").Aggregate,
 								&crypto.CryptoValue{

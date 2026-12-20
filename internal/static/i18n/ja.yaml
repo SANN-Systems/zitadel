@@ -144,6 +144,8 @@ Errors:
       Reserved: "ユーザー名はすでに使用されています"
       Empty: "ユーザー名が空です"
     Code:
+      Exhausted: "Koden virker ikke lenger. Be om en ny kode."
+      TooMany: "Du har bedt om for mange koder. Prøv igjen neste klokketime."
       Empty: "コードは空です"
       NotFound: "コードが見つかりません"
       Expired: "有効期限切れのコードです"

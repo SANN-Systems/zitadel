@@ -1900,7 +1900,7 @@ func TestCommands_VerifyUserEmail(t *testing.T) {
 								true,
 							),
 						),
-						eventFromEventPusher(
+						eventFromEventPusherWithCreationDateNow(
 							user.NewHumanEmailCodeAddedEvent(context.Background(),
 								&user.NewAggregate("user1", "org1").Aggregate,
 								&crypto.CryptoValue{
@@ -2015,7 +2015,7 @@ func TestCommands_verifyUserEmailWithGenerator(t *testing.T) {
 								true,
 							),
 						),
-						eventFromEventPusher(
+						eventFromEventPusherWithCreationDateNow(
 							user.NewHumanEmailCodeAddedEvent(context.Background(),
 								&user.NewAggregate("user1", "org1").Aggregate,
 								&crypto.CryptoValue{

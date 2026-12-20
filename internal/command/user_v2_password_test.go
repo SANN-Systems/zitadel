@@ -517,6 +517,8 @@ func TestCommands_requestPasswordReset(t *testing.T) {
 								language.English, domain.GenderUnspecified, "email", false),
 						),
 					),
+					// Sann (0001): kallet har en bruker i konteksten, så sannLoginClient leser instansmedlemskapet før push.
+					expectFilter(),
 					expectPush(
 						user.NewHumanPasswordCodeAddedEventV2(authz.NewMockContext("instance1", "org1", "userID"), &user.NewAggregate("userID", "org1").Aggregate,
 							&crypto.CryptoValue{

@@ -80,7 +80,7 @@ func (m *MockRepository) ExpectInstanceIDsError(err error) *MockRepository {
 // ExpectPush checks if the expectedCommands are send to the Push method.
 // The call will sleep at least the amount of passed duration.
 func (m *MockRepository) ExpectPush(expectedCommands []eventstore.Command, sleep time.Duration) *MockRepository {
-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
 			m.MockPusher.ctrl.T.Helper()
 
@@ -135,7 +135,7 @@ func (m *MockRepository) ExpectPush(expectedCommands []eventstore.Command, sleep
 func (m *MockRepository) ExpectPushFailed(err error, expectedCommands []eventstore.Command) *MockRepository {
 	m.MockPusher.ctrl.T.Helper()
 
-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
 			if len(expectedCommands) != len(commands) {
 				return nil, fmt.Errorf("unexpected amount of commands: want %d, got %d", len(expectedCommands), len(commands))
@@ -211,7 +211,7 @@ func (e *mockEvent) CreatedAt() time.Time {
 }
 
 func (m *MockRepository) ExpectRandomPush(expectedCommands []eventstore.Command) *MockRepository {
-	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), commandTypesMatcher{commands: expectedCommands}).DoAndReturn(
 		func(ctx context.Context, _ database.ContextQueryExecuter, commands ...eventstore.Command) ([]eventstore.Event, error) {
 			assert.Len(m.MockPusher.ctrl.T, commands, len(expectedCommands))
 
@@ -236,4 +236,30 @@ func (m *MockRepository) ExpectRandomPushFailed(err error, expectedEvents []even
 		},
 	)
 	return m
+}
+
+// Match intent types before consuming an expectation, while ExpectPush still
+// asserts the complete aggregate, creator, revision, payload and constraints.
+type commandTypesMatcher struct{ commands []eventstore.Command }
+
+func (m commandTypesMatcher) String() string { return "the expected event types" }
+func (m commandTypesMatcher) Matches(value interface{}) bool {
+	var commands []eventstore.Command
+	switch v := value.(type) {
+	case eventstore.Command:
+		commands = []eventstore.Command{v}
+	case []eventstore.Command:
+		commands = v
+	default:
+		return false
+	}
+	if len(commands) != len(m.commands) {
+		return false
+	}
+	for i, c := range commands {
+		if c.Type() != m.commands[i].Type() {
+			return false
+		}
+	}
+	return true
 }

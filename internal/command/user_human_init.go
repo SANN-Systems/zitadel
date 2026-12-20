@@ -3,8 +3,6 @@ package command
 import (
 	"context"
 
-	"github.com/zitadel/logging"
-
 	"github.com/zitadel/zitadel/internal/crypto"
 	"github.com/zitadel/zitadel/internal/domain"
 	"github.com/zitadel/zitadel/internal/eventstore"
@@ -42,7 +40,7 @@ func (c *Commands) ResendInitialMail(ctx context.Context, userID string, email d
 		authRequestID = existingCode.AuthRequestID
 	}
 	events = append(events, user.NewHumanInitialCodeAddedEvent(ctx, userAgg, initCode.Code, initCode.Expiry, authRequestID))
-	pushedEvents, err := c.eventstore.Push(ctx, events...)
+	pushedEvents, err := c.sannPushCode(ctx, "init", sannV1PublicRequest(ctx), events...)
 	if err != nil {
 		return nil, err
 	}
@@ -70,11 +68,9 @@ func (c *Commands) HumanVerifyInitCode(ctx context.Context, userID, resourceOwne
 	}
 
 	userAgg := UserAggregateFromWriteModel(&existingCode.WriteModel)
-	err = crypto.VerifyCode(existingCode.CodeCreationDate, existingCode.CodeExpiry, existingCode.Code, code, initCodeGenerator.Alg())
-	if err != nil {
-		_, err = c.eventstore.Push(ctx, user.NewHumanInitializedCheckFailedEvent(ctx, userAgg))
-		logging.WithFields("userID", userAgg.ID).OnError(err).Error("NewHumanInitializedCheckFailedEvent push failed")
-		return zerrors.ThrowInvalidArgument(err, "COMMAND-11v6G", "Errors.User.Code.Invalid")
+	current := sannInitCode(existingCode)
+	if err = c.sannVerifyCode(ctx, current, code, initCodeGenerator.Alg()); err != nil {
+		return sannVerificationError(err, "COMMAND-11v6G")
 	}
 	commands := []eventstore.Command{
 		user.NewHumanInitializedCheckSucceededEvent(ctx, userAgg),
@@ -89,7 +85,7 @@ func (c *Commands) HumanVerifyInitCode(ctx context.Context, userID, resourceOwne
 		}
 		commands = append(commands, passwordCommand)
 	}
-	_, err = c.eventstore.Push(ctx, commands...)
+	_, err = c.sannPushSuccess(ctx, current, commands...)
 	return err
 }
 

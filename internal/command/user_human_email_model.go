@@ -12,6 +12,7 @@ import (
 
 type HumanEmailWriteModel struct {
 	eventstore.WriteModel
+	sannCodeState
 
 	Email           domain.EmailAddress
 	IsEmailVerified bool
@@ -61,10 +62,15 @@ func (wm *HumanEmailWriteModel) Reduce() error {
 			wm.IsEmailVerified = false
 			wm.Code = nil
 		case *user.HumanEmailCodeAddedEvent:
+			wm.sannCodeState = sannCodeState{Generation: e.Sequence()}
 			wm.Code = e.Code
 			wm.CodeCreationDate = e.CreationDate()
 			wm.CodeExpiry = e.Expiry
 			wm.AuthRequestID = e.AuthRequestID
+		case *user.HumanEmailVerificationFailedEvent:
+			if e.SannGeneration != 0 && e.SannGeneration == wm.Generation {
+				wm.Attempts++
+			}
 		case *user.HumanEmailVerifiedEvent:
 			wm.IsEmailVerified = true
 			wm.Code = nil
@@ -109,6 +115,8 @@ func (wm *HumanEmailWriteModel) Query() *eventstore.SearchQueryBuilder {
 			user.HumanEmailChangedType,
 			user.UserV1EmailCodeAddedType,
 			user.HumanEmailCodeAddedType,
+			user.HumanEmailVerificationFailedType,
+			user.UserV1EmailVerificationFailedType,
 			user.UserV1EmailVerifiedType,
 			user.HumanEmailVerifiedType,
 			user.UserRemovedType).

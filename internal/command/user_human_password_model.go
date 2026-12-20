@@ -12,6 +12,7 @@ import (
 
 type HumanPasswordWriteModel struct {
 	eventstore.WriteModel
+	sannCodeState
 
 	EncodedHash          string
 	SecretChangeRequired bool
@@ -133,11 +134,15 @@ func (wm *HumanPasswordWriteModel) Reduce() error {
 		case *user.HumanInitializedCheckSucceededEvent:
 			wm.UserState = domain.UserStateActive
 		case *user.HumanPasswordChangedEvent:
+			wm.GeneratorID = ""
+			wm.VerificationID = ""
 			wm.EncodedHash = crypto.SecretOrEncodedHash(e.Secret, e.EncodedHash)
 			wm.SecretChangeRequired = e.ChangeRequired
 			wm.Code = nil
 			wm.PasswordCheckFailedCount = 0
 		case *user.HumanPasswordCodeAddedEvent:
+			wm.sannCodeState = sannCodeState{Generation: e.Sequence()}
+			wm.VerificationID = ""
 			wm.Code = e.Code
 			wm.CodeCreationDate = e.CreationDate()
 			wm.CodeExpiry = e.Expiry
@@ -159,6 +164,10 @@ func (wm *HumanPasswordWriteModel) Reduce() error {
 			wm.PasswordCheckFailedCount = 0
 			if wm.UserState != domain.UserStateDeleted {
 				wm.UserState = domain.UserStateActive
+			}
+		case *user.HumanPasswordCodeCheckFailedEvent:
+			if e.SannGeneration != 0 && e.SannGeneration == wm.Generation {
+				wm.Attempts++
 			}
 		case *user.UserRemovedEvent:
 			wm.EncodedHash = ""
@@ -187,6 +196,10 @@ var humanPasswordStateEventTypes = []eventstore.EventType{
 	user.HumanInitializedCheckSucceededType,
 	user.HumanPasswordChangedType,
 	user.HumanPasswordCodeAddedType,
+	// Sann: forsøkene per kode hører til kodens generasjon, ikke til passordsjekkene.
+	// De må derfor lastes uten grensen checksAfterSequence, ellers nullstiller en vellykket
+	// passordsjekk telleren for en kode som fortsatt gjelder.
+	user.HumanPasswordCodeCheckFailedType,
 	user.HumanPasswordCodeSentType,
 	user.HumanEmailVerifiedType,
 	user.HumanPasswordHashUpdatedType,

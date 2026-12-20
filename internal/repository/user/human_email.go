@@ -92,9 +92,13 @@ func HumanEmailVerifiedEventMapper(event eventstore.Event) (eventstore.Event, er
 
 type HumanEmailVerificationFailedEvent struct {
 	eventstore.BaseEvent `json:"-"`
+	SannGeneration       uint64 `json:"sannGeneration,omitempty"`
 }
 
 func (e *HumanEmailVerificationFailedEvent) Payload() interface{} {
+	if e.SannGeneration != 0 {
+		return e
+	}
 	return nil
 }
 
@@ -113,12 +117,17 @@ func NewHumanEmailVerificationFailedEvent(ctx context.Context, aggregate *events
 }
 
 func HumanEmailVerificationFailedEventMapper(event eventstore.Event) (eventstore.Event, error) {
-	return &HumanEmailVerificationFailedEvent{
-		BaseEvent: *eventstore.BaseEventFromRepo(event),
-	}, nil
+	e := &HumanEmailVerificationFailedEvent{BaseEvent: *eventstore.BaseEventFromRepo(event)}
+	if len(event.DataAsBytes()) > 0 {
+		if err := event.Unmarshal(e); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
 }
 
 type HumanEmailCodeAddedEvent struct {
+	SannPublicHour       int64 `json:"sannPublicHour,omitempty"`
 	eventstore.BaseEvent `json:"-"`
 
 	Code              *crypto.CryptoValue `json:"code,omitempty"`

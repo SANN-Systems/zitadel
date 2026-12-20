@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/shopspring/decimal"
 	"github.com/zitadel/passwap"
 	"github.com/zitadel/passwap/verifier"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/zitadel/zitadel/internal/crypto"
+	"github.com/zitadel/zitadel/internal/database"
 	"github.com/zitadel/zitadel/internal/domain"
 	"github.com/zitadel/zitadel/internal/eventstore"
 	"github.com/zitadel/zitadel/internal/eventstore/repository"
@@ -33,6 +35,28 @@ func eventstoreExpect(t *testing.T, expects ...expect) *eventstore.Eventstore {
 	for _, e := range expects {
 		e(m)
 	}
+	// Legacy command tests keep their complete event expectations. The new
+	// transaction's SQL semantics are exercised against real Postgres separately.
+	m.MockQuerier.EXPECT().Client().DoAndReturn(func() *database.DB {
+		db, sqlMock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		sqlMock.MatchExpectationsInOrder(false)
+		sqlMock.ExpectBegin()
+		sqlMock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"invalid"}).AddRow(false))
+		sqlMock.ExpectCommit()
+		sqlMock.ExpectRollback()
+		return &database.DB{DB: db}
+	}).AnyTimes()
+	m.MockPusher.EXPECT().Push(gomock.Any(), gomock.Any(), sannReservationMatcher{}).DoAndReturn(func(_ context.Context, _ database.ContextQueryExecuter, cmds ...eventstore.Command) ([]eventstore.Event, error) {
+		events := make([]eventstore.Event, len(cmds))
+		for i, cmd := range cmds {
+			events[i] = eventFromEventPusher(cmd)
+		}
+		return events, nil
+	}).AnyTimes()
 	es := eventstore.NewEventstore(
 		&eventstore.Config{
 			Querier: m.MockQuerier,
@@ -74,7 +98,7 @@ func eventPusherToEvents(eventsPushes ...eventstore.Command) []*repository.Event
 
 func expectPush(commands ...eventstore.Command) expect {
 	return func(m *mock.MockRepository) {
-		m.ExpectPush(commands, 0)
+		m.ExpectPush(sannExpectedReservations(commands), 0)
 	}
 }
 
@@ -86,7 +110,7 @@ func expectPushSlow(sleep time.Duration, commands ...eventstore.Command) expect 
 
 func expectPushFailed(err error, commands ...eventstore.Command) expect {
 	return func(m *mock.MockRepository) {
-		m.ExpectPushFailed(err, commands)
+		m.ExpectPushFailed(err, sannExpectedReservations(commands))
 	}
 }
 
@@ -391,4 +415,35 @@ func mockPasswordHasher(x string) *crypto.Hasher {
 		Swapper:  passwap.NewSwapper(plainHasher{x: x}),
 		Prefixes: []string{"$plain$"},
 	}
+}
+
+type sannReservationMatcher struct{}
+
+func (sannReservationMatcher) String() string { return "a code comparison reservation" }
+func (sannReservationMatcher) Matches(value interface{}) bool {
+	cmd, ok := value.(eventstore.Command)
+	if !ok {
+		return false
+	}
+	for _, constraint := range cmd.UniqueConstraints() {
+		if constraint.UniqueType == "sann_code_attempt" {
+			return true
+		}
+	}
+	return false
+}
+func sannExpectedReservations(cmds []eventstore.Command) []eventstore.Command {
+	for i, cmd := range cmds {
+		kind := ""
+		switch cmd.Type() {
+		case user.HumanEmailVerificationFailedType:
+			kind = "email"
+		case user.HumanInitializedCheckFailedType:
+			kind = "init"
+		}
+		if kind != "" {
+			cmds[i] = sannConstraint(cmd, "sann_code_attempt", kind, 0, 1)
+		}
+	}
+	return cmds
 }
