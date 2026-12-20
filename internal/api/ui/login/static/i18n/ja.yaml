@@ -428,117 +428,117 @@ Footer:
 SignIn: '{{.Provider}} でサインイン'
 
 Errors:
-  Internal: 内部でエラーが発生しました
+  Internal: "Det oppstod en intern feil"
   AuthRequest:
-    NotFound: 認証リクエストが見つかりません
-    UserAgentNotCorresponding: ユーザーエージェントが対応していません
-    UserAgentNotFound: ユーザーエージェントIDが見つかりません
-    TokenNotFound: トークンが見つかりません
-    RequestTypeNotSupported: リクエストタイプがサポートされていません
-    MissingParameters: 必要なパラメーターが不足しています
+    NotFound: "Fant ikke autentiseringsforespørselen"
+    UserAgentNotCorresponding: "Brukeragenten samsvarer ikke"
+    UserAgentNotFound: "Fant ikke brukeragent-ID-en"
+    TokenNotFound: "Fant ikke tokenet"
+    RequestTypeNotSupported: "Forespørselstypen støttes ikke"
+    MissingParameters: "Påkrevde parametere mangler"
   User:
-    NotFound: ユーザーが見つかりません
-    AlreadyExists: ユーザーは既に存在します
-    Inactive: ユーザーは非アクティブです
-    NotFoundOnOrg: ユーザーは、選択した組織で見つけることができませんでした
-    NotAllowedOrg: ユーザーは必要な組織のメンバーではありません
-    NotMatchingUserID: AuthRequestのユーザーとユーザーは一致しません
-    UserIDMissing: ユーザーIDが空です
-    Invalid: 無効なユーザーデータです
-    DomainNotAllowedAsUsername: このドメインはすでに予約されているため使用できません
-    NotAllowedToLink: このユーザーは外部ログインプロバイダーにリンクすることを許可されていません
+    NotFound: "Fant ikke brukeren"
+    AlreadyExists: "Brukeren finnes allerede"
+    Inactive: "Brukeren er inaktiv"
+    NotFoundOnOrg: "Fant ikke brukeren i den valgte organisasjonen"
+    NotAllowedOrg: "Brukeren er ikke medlem av den påkrevde organisasjonen"
+    NotMatchingUserID: "Brukeren samsvarer ikke med brukeren i autentiseringsforespørselen"
+    UserIDMissing: "Bruker-ID-en er tom"
+    Invalid: "Ugyldige brukerdata"
+    DomainNotAllowedAsUsername: "Domenet er allerede reservert og kan ikke brukes"
+    NotAllowedToLink: "Brukeren har ikke lov til å kobles til en ekstern innloggingsleverandør"
     Profile:
-      NotFound: プロファイルが見つかりません
-      NotChanged: プロファイルが変更されていません
-      Empty: プロファイルが空です
-      FirstNameEmpty: プロフィールでは名欄が空白です。
-      LastNameEmpty: プロフィールでは姓欄が空白です。
-      IDMissing: プロファイルIDが不足しています
+      NotFound: "Fant ikke profilen"
+      NotChanged: "Profilen er ikke endret"
+      Empty: "Profilen er tom"
+      FirstNameEmpty: "Fornavnet i profilen er tomt"
+      LastNameEmpty: "Etternavnet i profilen er tomt"
+      IDMissing: "Profil-ID-en mangler"
     Email:
-      NotFound: メールアドレスが見つかりません
-      Invalid: メールアドレスが無効です
-      AlreadyVerified: メールアドレスはすでに登録されています
-      NotChanged: メールアドレスが変更されていません
-      Empty: メールアドレスが空です
-      IDMissing: メールアドレスIDが不足しています
+      NotFound: "Fant ikke e-postadressen"
+      Invalid: "E-postadressen er ugyldig"
+      AlreadyVerified: "E-postadressen er allerede bekreftet"
+      NotChanged: "E-postadressen er ikke endret"
+      Empty: "E-postadressen er tom"
+      IDMissing: "E-post-ID-en mangler"
     Phone:
-      NotFound: 電話番号が見つかりません
-      Invalid: 電話番号が無効です
-      AlreadyVerified: 電話番号はすでに登録されています
-      Empty: 電話番号が空です
-      NotChanged: 電話番号が変更されていません
+      NotFound: "Fant ikke telefonnummeret"
+      Invalid: "Telefonnummeret er ugyldig"
+      AlreadyVerified: "Telefonnummeret er allerede bekreftet"
+      Empty: "Telefonnummeret er tomt"
+      NotChanged: "Telefonnummeret er ikke endret"
     Address:
-      NotFound: 住所が見つかりません
-      NotChanged: 住所が変更されていません
+      NotFound: "Fant ikke adressen"
+      NotChanged: "Adressen er ikke endret"
     Username:
-      AlreadyExists: ユーザー名はすでに使用されています
-      Reserved: ユーザー名はすでに使用されています
-      Empty: ユーザー名が空です
+      AlreadyExists: "Brukernavnet er allerede i bruk"
+      Reserved: "Brukernavnet er allerede i bruk"
+      Empty: "Brukernavnet er tomt"
     Password:
-      ConfirmationWrong: 確認用パスワードが間違っています
-      Empty: パスワードが空です
-      Invalid: 無効なパスワードです
-      InvalidAndLocked: パスワードが無効かつユーザーがロックされているため、管理者に連絡してください。
-      NotChanged: 新しいパスワードは現在のパスワードと同じにすることはできません
+      ConfirmationWrong: "Passordbekreftelsen er feil"
+      Empty: "Passordet er tomt"
+      Invalid: "Passordet er ugyldig"
+      InvalidAndLocked: "Passordet er ugyldig og brukeren er låst. Kontakt administratoren din."
+      NotChanged: "Det nye passordet kan ikke være det samme som det nåværende passordet ditt"
     UsernameOrPassword:
-      Invalid: ユーザー名またはパスワードは無効です
+      Invalid: "Brukernavnet eller passordet er ugyldig"
     PasswordComplexityPolicy:
-      NotFound: パスワードポリシーが見つかりません
-      MinLength: パスワードが短すぎます
-      HasLower: パスワードに小文字を含める必要があります
-      HasUpper: パスワードに大文字を含める必要があります
-      HasNumber: パスワードに数字を含める必要があります
-      HasSymbol: パスワードに記号を含める必要があります
+      NotFound: "Fant ikke passordreglene"
+      MinLength: "Passordet er for kort"
+      HasLower: "Passordet må inneholde en liten bokstav"
+      HasUpper: "Passordet må inneholde en stor bokstav"
+      HasNumber: "Passordet må inneholde et tall"
+      HasSymbol: "Passordet må inneholde et symbol"
     Code:
       Exhausted: "Koden virker ikke lenger. Be om en ny kode."
       LinkExhausted: "Lenken virker ikke lenger. Bruk Glemt passord, eller be om en ny invitasjon."
       TooMany: "Du har bedt om for mange koder. Prøv igjen neste klokketime."
-      Expired: 有効期限切れのコードです
-      Invalid: 無効なコードです
-      Empty: コードが空です
-      CryptoCodeNil: 暗号コードがありません
-      NotFound: コードが見つかりません
-      GeneratorAlgNotSupported: サポートされていない生成アルゴリズムです
+      Expired: "Koden er utløpt"
+      Invalid: "Koden er ugyldig"
+      Empty: "Koden er tom"
+      CryptoCodeNil: "Kryptokoden mangler"
+      NotFound: "Fant ikke koden"
+      GeneratorAlgNotSupported: "Generatoralgoritmen støttes ikke"
     EmailVerify:
-      UserIDEmpty: ユーザーIDが空です
+      UserIDEmpty: "Bruker-ID-en er tom"
     ExternalData:
-      CouldNotRead: 外部データを正しく読み取ることができません
+      CouldNotRead: "Eksterne data kunne ikke leses riktig"
     MFA:
-      NoProviders: 利用可能なMFAプロバイダーはありません
+      NoProviders: "Ingen tilgjengelige leverandører for flerfaktorautentisering"
       OTP:
-        AlreadyReady: 多要素OTP（ワンタイムパスワード）は設定済みです
-        NotExisting: 多要素OTP（ワンタイムパスワード）が存在しません
-        InvalidCode: 無効なコード
-        Reused: このコードはすでに使用されています。新しいコードをお待ちください
-        NotReady: 多要素OTP（ワンタイムパスワード）は利用可能でありません
-    Locked: ユーザーはロックされています
-    SomethingWentWrong: エラーが発生しました
-    NotActive: ユーザーはアクティブではありません
+        AlreadyReady: "Flerfaktor-OTP (engangspassord) er allerede satt opp"
+        NotExisting: "Flerfaktor-OTP (engangspassord) finnes ikke"
+        InvalidCode: "Ugyldig kode"
+        Reused: "Denne koden er allerede brukt. Vent på en ny kode"
+        NotReady: "Flerfaktor-OTP (engangspassord) er ikke klar"
+    Locked: "Brukeren er låst"
+    SomethingWentWrong: "Noe gikk galt"
+    NotActive: "Brukeren er ikke aktiv"
     ExternalIDP:
-      IDPTypeNotImplemented: IDPタイプが実装されていません
-      NotAllowed: 外部ログインプロバイダーが許可されていません
-      IDPConfigIDEmpty: IDプロバイダーIDが空です
-      ExternalUserIDEmpty: 外部ユーザーIDが空です
-      UserDisplayNameEmpty: 表示ユーザー名が空です
-      NoExternalUserData: 外部ユーザー情報を取得できません
-      CreationNotAllowed: このプロバイダーでは、新しいユーザーの作成は許可されていません
-      LinkingNotAllowed: このプロバイダーでは、ユーザーのリンクが許可されていません
-      NoOptionAllowed: このプロバイダーでは作成もリンクも許可されていません。 管理者にお問い合わせください。
+      IDPTypeNotImplemented: "IDP-typen er ikke implementert"
+      NotAllowed: "Den eksterne innloggingsleverandøren er ikke tillatt"
+      IDPConfigIDEmpty: "Identitetsleverandør-ID-en er tom"
+      ExternalUserIDEmpty: "Den eksterne bruker-ID-en er tom"
+      UserDisplayNameEmpty: "Visningsnavnet til brukeren er tomt"
+      NoExternalUserData: "Mottok ingen eksterne brukerdata"
+      CreationNotAllowed: "Denne leverandøren tillater ikke at en ny bruker opprettes"
+      LinkingNotAllowed: "Denne leverandøren tillater ikke at en bruker kobles"
+      NoOptionAllowed: "Denne leverandøren tillater verken oppretting eller kobling. Kontakt administratoren din."
       LoginFailedSwitchLocal: |
-        外部IDプロバイダーへのログインに失敗しました。ローカルログインに戻ります。
+        Innloggingen hos den eksterne IDP-en mislyktes. Går tilbake til lokal innlogging.
 
-        エラーの詳細: {{.Details}}
-    GrantRequired: ログインできません。このユーザーは、アプリケーションに少なくとも1つの権限を付与されていることが必要です。管理者にお問い合わせください。
-    ProjectRequired: ログインできません。ユーザーの組織がプロジェクトに権限を付与されている必要があります。管理者にお問い合わせください。
+        Feildetaljer: {{.Details}}
+    GrantRequired: "Innlogging er ikke mulig. Brukeren må ha minst én tildeling i applikasjonen. Kontakt administratoren din."
+    ProjectRequired: "Innlogging er ikke mulig. Prosjektet må være tildelt organisasjonen til brukeren. Kontakt administratoren din."
   IdentityProvider:
-    InvalidConfig: 無効なIDプロバイダーの構成です
+    InvalidConfig: "Oppsettet for identitetsleverandøren er ugyldig"
   IAM:
     LockoutPolicy:
-      NotExisting: ロックアウトポリシーが存在しません
+      NotExisting: "Låsereglene finnes ikke"
   Org:
     LoginPolicy:
-      RegistrationNotAllowed: 新規登録は許可されていません
+      RegistrationNotAllowed: "Registrering er ikke tillatt"
   DeviceAuth:
-    NotExisting: ユーザーコードが存在しません
+    NotExisting: "Brukerkoden finnes ikke"
 
 optional: "（オプション）"

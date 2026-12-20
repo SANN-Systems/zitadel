@@ -38,7 +38,7 @@ var sannV1Texts = map[string]map[string]string{
 	},
 	"Errors.User.Code.Invalid": {
 		"en": "Code is invalid",
-		"ja": "無効なコードです",
+		"ja": "Koden er ugyldig", // patch 0004: Norwegian instead of Japanese
 	},
 }
 
